@@ -1,0 +1,1864 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, RotateCcw, X } from 'lucide-react';
+import {
+  MediaSource,
+  MultiviewPunchMode,
+  OutputContentMode,
+  OutputScreenInfo,
+  Scene,
+  SceneCategory,
+  SceneLayer,
+  ShortcutBinding,
+  SourceType,
+  StudioProject,
+  TransitionType,
+} from './types/studio';
+import { createDefaultProject } from './engine/defaultProject';
+import {
+  exportProjectToJsonFile,
+  loadProjectAutosave,
+  markSessionActive,
+  saveProjectAutosave,
+  wasUncleanShutdown,
+} from './engine/mediaStorage';
+import { audioEngine } from './engine/audioEngine';
+import { mediaRegistry } from './engine/mediaRegistry';
+import { compositeTransition, renderSceneToCanvas } from './engine/compositor';
+import {
+  detectScreens,
+  OUTPUT_CHANNEL_NAME,
+  OutputChannelMessage,
+  parseOutputResolution,
+  subscribeScreenChanges,
+} from './engine/screenManager';
+import { startBackgroundFrameClock } from './engine/frameClock';
+
+import { TopToolbar } from './components/TopToolbar';
+import { PreviewMonitor, ProgramMonitor } from './components/MonitorPanel';
+import { TransitionCenter } from './components/TransitionCenter';
+import { SceneManagerPanel } from './components/SceneManagerPanel';
+import { AudioMixerPanel } from './components/AudioMixerPanel';
+import { InputsDock } from './components/InputsDock';
+import { AddSourceModal } from './components/AddSourceModal';
+import { SourceSettingsModal } from './components/SourceSettingsModal';
+import { ScreenOutputModal } from './components/ScreenOutputModal';
+import { StandaloneProjectorWindow } from './components/ProjectorOutputView';
+import { MultiviewGrid } from './components/MultiviewGrid';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { DesktopGuideModal } from './components/DesktopGuideModal';
+import { QuickTimerModal } from './components/QuickTimerModal';
+import { HardwareResourcesModal } from './components/HardwareResourcesModal';
+
+export default function App() {
+  const isStandaloneOutput = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('output') === 'projector';
+  }, []);
+
+  if (isStandaloneOutput) {
+    return <StandaloneProjectorWindow />;
+  }
+
+  return <StudioWorkspace />;
+}
+
+const StudioWorkspace: React.FC = () => {
+  const [project, setProject] = useState<StudioProject>(() => {
+    const saved = loadProjectAutosave();
+    return saved || createDefaultProject();
+  });
+
+  const [showRecoveryBanner, setShowRecoveryBanner] = useState<boolean>(() =>
+    wasUncleanShutdown()
+  );
+  const [viewMode, setViewMode] = useState<'studio' | 'multiview'>('studio');
+  const [multiviewPunchMode, setMultiviewPunchMode] =
+    useState<MultiviewPunchMode>('program_cut');
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(
+    () => project.sources[0]?.id || null
+  );
+
+  // Modals
+  const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const [addSourceInitialType, setAddSourceInitialType] = useState<SourceType | undefined>(undefined);
+  const [quickTimerOpen, setQuickTimerOpen] = useState(false);
+  const [hardwareModalOpen, setHardwareModalOpen] = useState(false);
+  const [settingsSourceId, setSettingsSourceId] = useState<string | null>(null);
+  const [screenModalOpen, setScreenModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [guideModalOpen, setGuideModalOpen] = useState(false);
+
+  // Screens & Output
+  const [screens, setScreens] = useState<OutputScreenInfo[]>([]);
+  const [screenPermState, setScreenPermState] = useState<
+    'granted' | 'prompt' | 'unsupported' | 'denied'
+  >('prompt');
+  const [selectedScreenId, setSelectedScreenId] = useState<string | null>(
+    project.lastScreenId
+  );
+  const [outputActive, setOutputActive] = useState(false);
+  const [projectorConnected, setProjectorConnected] = useState(false);
+  const [disconnectAlert, setDisconnectAlert] = useState<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+
+  // Transition engine state
+  const [tBarValue, setTBarValue] = useState(0);
+  const [isTransitioning, setIsTransitioning] = useState(false);
+  const [transitionProgress, setTransitionProgress] = useState(0);
+
+  // Refs for 60fps canvas rendering without stale closures
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const programCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fullscreenCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  const offscreenFromRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenToRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenOutputRef = useRef<HTMLCanvasElement | null>(null);
+  const pendingBitmapRef = useRef(false);
+  const outputChannelRef = useRef<BroadcastChannel | null>(null);
+  const lastProjectorSeenAtRef = useRef<number>(0);
+  const forceFrameSyncRef = useRef<boolean>(false);
+
+  const transitionRef = useRef<{
+    active: boolean;
+    fromSceneId: string;
+    toSceneId: string;
+    type: TransitionType;
+    startTime: number;
+    durationMs: number;
+  } | null>(null);
+
+  const tBarTransitionRef = useRef<{
+    fromSceneId: string;
+    toSceneId: string;
+    value: number;
+  } | null>(null);
+
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const selectedLayerRef = useRef(selectedLayerId);
+  selectedLayerRef.current = selectedLayerId;
+  const outputActiveRef = useRef(outputActive);
+  outputActiveRef.current = outputActive;
+  const punchModeRef = useRef(multiviewPunchMode);
+  punchModeRef.current = multiviewPunchMode;
+
+  // Derived lookups
+  const sourcesMap = useMemo(
+    () => new Map(project.sources.map((s) => [s.id, s])),
+    [project.sources]
+  );
+  const previewScene = useMemo(
+    () => project.scenes.find((s) => s.id === project.previewSceneId),
+    [project.scenes, project.previewSceneId]
+  );
+  const programScene = useMemo(
+    () => project.scenes.find((s) => s.id === project.programSceneId),
+    [project.scenes, project.programSceneId]
+  );
+  const previewSourceIds = useMemo(
+    () => new Set(previewScene?.layers.map((l) => l.sourceId) || []),
+    [previewScene]
+  );
+  const programSourceIds = useMemo(() => {
+    const ids = new Set(programScene?.layers.map((l) => l.sourceId) || []);
+    for (const ov of project.overlays) {
+      if (project.activeOverlayIds.includes(ov.id)) {
+        ids.add(ov.sourceId);
+      }
+    }
+    return ids;
+  }, [programScene, project.overlays, project.activeOverlayIds]);
+
+  const selectedScreen = useMemo(
+    () => screens.find((s) => s.id === selectedScreenId) || screens[0],
+    [screens, selectedScreenId]
+  );
+  const selectedScreenRef = useRef(selectedScreen);
+  selectedScreenRef.current = selectedScreen;
+
+  const resolvedOutputSize = useMemo(
+    () => parseOutputResolution(project.outputResolution, selectedScreen, project.resolution),
+    [project.outputResolution, selectedScreen, project.resolution]
+  );
+
+  // Mark session active for crash recovery detection
+  useEffect(() => {
+    markSessionActive(true);
+    const onBeforeUnload = () => {
+      saveProjectAutosave(projectRef.current);
+      markSessionActive(false);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, []);
+
+  // Periodic Autosave
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      saveProjectAutosave(project);
+      setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [project]);
+
+  // Screen detection & hotplug monitoring
+  const refreshScreens = useCallback(async (requestPermission = false) => {
+    const res = await detectScreens(requestPermission);
+    setScreens(res.screens);
+    setScreenPermState(res.permissionState);
+
+    setSelectedScreenId((prevId) => {
+      if (prevId && res.screens.some((s) => s.id === prevId)) {
+        setDisconnectAlert(null);
+        return prevId;
+      }
+      if (prevId && res.screens.length > 0 && !res.screens.some((s) => s.id === prevId)) {
+        setDisconnectAlert(
+          'La pantalla de salida seleccionada se ha desconectado. Selecciona otra pantalla disponible.'
+        );
+      }
+      const secondary = res.screens.find((s) => !s.isPrimary);
+      return secondary?.id || res.screens[0]?.id || null;
+    });
+  }, []);
+
+  useEffect(() => {
+    void refreshScreens(false);
+    const unsubWeb = subscribeScreenChanges(() => {
+      void refreshScreens(false);
+    });
+    const electronBridge = (window as unknown as {
+      visionMixElectron?: {
+        onDisplaysChanged: (cb: (displays: OutputScreenInfo[]) => void) => () => void;
+      };
+    }).visionMixElectron;
+    const unsubElectron = electronBridge?.onDisplaysChanged
+      ? electronBridge.onDisplaysChanged((displays) => {
+          setScreens(displays);
+          setSelectedScreenId((prevId) => {
+            if (prevId && !displays.some((d) => d.id === prevId)) {
+              setDisconnectAlert(
+                'La pantalla secundaria se desconectó. Elige otro monitor sin perder tus escenas.'
+              );
+              return displays.find((d) => !d.isPrimary)?.id || displays[0]?.id || null;
+            }
+            return prevId || displays.find((d) => !d.isPrimary)?.id || displays[0]?.id || null;
+          });
+        })
+      : undefined;
+
+    return () => {
+      unsubWeb();
+      unsubElectron?.();
+    };
+  }, [refreshScreens]);
+
+  // Sync MediaRegistry & Web Audio whenever sources or Program state change
+  useEffect(() => {
+    audioEngine.setMaster(project.masterVolume, project.masterMuted);
+
+    for (const src of project.sources) {
+      void mediaRegistry.ensureSourceLoaded(
+        src,
+        (sourceId, duration, width, height) => {
+          setProject((prev) => ({
+            ...prev,
+            sources: prev.sources.map((s) =>
+              s.id === sourceId
+                ? {
+                    ...s,
+                    width: width || s.width,
+                    height: height || s.height,
+                    playback: { ...s.playback, duration },
+                  }
+                : s
+            ),
+          }));
+        },
+        (sourceId, currentTime) => {
+          setProject((prev) => ({
+            ...prev,
+            sources: prev.sources.map((s) =>
+              s.id === sourceId
+                ? { ...s, playback: { ...s.playback, currentTime } }
+                : s
+            ),
+          }));
+        },
+        (sourceId) => {
+          // Handle end of playback / playlist autoAdvance
+          setProject((prev) => ({
+            ...prev,
+            sources: prev.sources.map((s) => {
+              if (s.id !== sourceId) return s;
+              if (s.type === 'playlist' && s.playlistConfig && s.playlistConfig.autoAdvance) {
+                const len = s.playlistConfig.items.length;
+                if (len > 0) {
+                  const nextIdx = s.playlistConfig.currentIndex + 1;
+                  if (nextIdx < len || s.playlistConfig.repeatList) {
+                    return {
+                      ...s,
+                      playlistConfig: {
+                        ...s.playlistConfig,
+                        currentIndex: nextIdx % len,
+                      },
+                      playback: { ...s.playback, currentTime: 0, playing: true },
+                    };
+                  }
+                }
+              }
+              return {
+                ...s,
+                playback: {
+                  ...s.playback,
+                  playing: s.playback.loop || s.type === 'loop_video',
+                },
+              };
+            }),
+          }));
+        }
+      );
+
+      audioEngine.updateChannel(
+        src.id,
+        src.audio,
+        programSourceIds.has(src.id) && !project.fadeToBlackActive
+      );
+    }
+  }, [project.sources, project.masterVolume, project.masterMuted, project.fadeToBlackActive, programSourceIds]);
+
+  // Clock & Countdown 1-second ticker
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setProject((prev) => {
+        const hasRunningTimer = prev.sources.some(
+          (s) => s.type === 'clock' && s.clockConfig?.running && s.clockConfig.mode !== 'clock'
+        );
+        if (!hasRunningTimer) return prev;
+        return {
+          ...prev,
+          sources: prev.sources.map((s) => {
+            if (s.type !== 'clock' || !s.clockConfig?.running || s.clockConfig.mode === 'clock') {
+              return s;
+            }
+            if (s.clockConfig.mode === 'countdown') {
+              const nextRem = Math.max(0, s.clockConfig.remainingSeconds - 1);
+              return {
+                ...s,
+                clockConfig: {
+                  ...s.clockConfig,
+                  remainingSeconds: nextRem,
+                  running: nextRem > 0,
+                },
+              };
+            }
+            return {
+              ...s,
+              clockConfig: {
+                ...s.clockConfig,
+                elapsedSeconds: s.clockConfig.elapsedSeconds + 1,
+              },
+            };
+          }),
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  // Apply Auto-Play on Program / Pause on Exit Program
+  const applyProgramPlaybackHooks = useCallback(
+    (prevProgramId: string, nextProgramId: string) => {
+      setProject((prev) => {
+        const prevScene = prev.scenes.find((s) => s.id === prevProgramId);
+        const nextScene = prev.scenes.find((s) => s.id === nextProgramId);
+        const prevSrcIds = new Set(prevScene?.layers.map((l) => l.sourceId) || []);
+        const nextSrcIds = new Set(nextScene?.layers.map((l) => l.sourceId) || []);
+
+        const updatedSources = prev.sources.map((src) => {
+          const entering = nextSrcIds.has(src.id) && !prevSrcIds.has(src.id);
+          const leaving = prevSrcIds.has(src.id) && !nextSrcIds.has(src.id);
+          if (entering && src.playback.autoPlayOnProgram) {
+            mediaRegistry.setPlaying(src.id, true, src.audio);
+            return { ...src, playback: { ...src.playback, playing: true } };
+          }
+          if (leaving && src.playback.pauseOnExitProgram) {
+            mediaRegistry.setPlaying(src.id, false, src.audio);
+            return { ...src, playback: { ...src.playback, playing: false } };
+          }
+          return src;
+        });
+
+        return { ...prev, sources: updatedSources };
+      });
+    },
+    []
+  );
+
+  // Execute CUT / AUTO Transition
+  const executeCut = useCallback(
+    (targetSceneId?: string) => {
+      const curr = projectRef.current;
+      const incomingId = targetSceneId || curr.previewSceneId;
+      const outgoingId = curr.programSceneId;
+      if (!incomingId) return;
+
+      transitionRef.current = null;
+      tBarTransitionRef.current = null;
+      setIsTransitioning(false);
+      setTransitionProgress(0);
+      setTBarValue(0);
+
+      applyProgramPlaybackHooks(outgoingId, incomingId);
+
+      setProject((prev) => ({
+        ...prev,
+        programSceneId: incomingId,
+        previewSceneId: targetSceneId ? prev.previewSceneId : outgoingId,
+        fadeToBlackActive: false,
+      }));
+    },
+    [applyProgramPlaybackHooks]
+  );
+
+  const executeAutoTransition = useCallback(
+    (overrideType?: TransitionType, targetSceneId?: string) => {
+      const curr = projectRef.current;
+      const type = overrideType || curr.transitionType;
+      if (type === 'CUT') {
+        executeCut(targetSceneId);
+        return;
+      }
+      if (type === 'FTB') {
+        setProject((prev) => ({ ...prev, fadeToBlackActive: !prev.fadeToBlackActive }));
+        return;
+      }
+
+      const incomingId = targetSceneId || curr.previewSceneId;
+      const outgoingId = curr.programSceneId;
+      if (!incomingId || incomingId === outgoingId) return;
+
+      applyProgramPlaybackHooks(outgoingId, incomingId);
+
+      transitionRef.current = {
+        active: true,
+        fromSceneId: outgoingId,
+        toSceneId: incomingId,
+        type,
+        startTime: performance.now(),
+        durationMs: Math.max(50, curr.transitionDurationMs),
+      };
+      setIsTransitioning(true);
+      setTransitionProgress(0);
+    },
+    [applyProgramPlaybackHooks, executeCut]
+  );
+
+  const handlePunchScene = useCallback(
+    (sceneId: string, overrideMode?: MultiviewPunchMode) => {
+      const mode = overrideMode || punchModeRef.current;
+      if (mode === 'preview') {
+        setProject((prev) => ({ ...prev, previewSceneId: sceneId }));
+        setSelectedLayerId(null);
+        return;
+      }
+      if (mode === 'program_auto') {
+        const curr = projectRef.current;
+        if (curr.programSceneId === sceneId && curr.fadeToBlackActive) {
+          setProject((prev) => ({ ...prev, fadeToBlackActive: false }));
+          return;
+        }
+        const effectiveType = curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType;
+        executeAutoTransition(effectiveType, sceneId);
+        return;
+      }
+      executeCut(sceneId);
+    },
+    [executeAutoTransition, executeCut]
+  );
+
+  const handleAssignSceneHotkey = useCallback(
+    (sceneId: string, hotkey: string | undefined) => {
+      const normalized = hotkey ? hotkey.trim().toUpperCase().slice(0, 1) : undefined;
+      setProject((prev) => ({
+        ...prev,
+        scenes: prev.scenes.map((sc) => {
+          if (sc.id === sceneId) {
+            return { ...sc, hotkey: normalized };
+          }
+          if (normalized && sc.hotkey?.toUpperCase() === normalized) {
+            return { ...sc, hotkey: undefined };
+          }
+          return sc;
+        }),
+      }));
+    },
+    []
+  );
+
+  const handleAutoAssignHotkeys = useCallback((style: 'numbers' | 'letters') => {
+    const numKeys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+    const letterKeys = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+    const pool = style === 'numbers' ? numKeys : letterKeys;
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((sc, idx) => ({
+        ...sc,
+        hotkey: pool[idx] || undefined,
+      })),
+    }));
+  }, []);
+
+  const handleTBarChange = useCallback(
+    (value: number) => {
+      const curr = projectRef.current;
+      if (!tBarTransitionRef.current) {
+        tBarTransitionRef.current = {
+          fromSceneId: curr.programSceneId,
+          toSceneId: curr.previewSceneId,
+          value,
+        };
+      } else {
+        tBarTransitionRef.current.value = value;
+      }
+      setTBarValue(value);
+
+      if (value >= 0.99) {
+        const { fromSceneId, toSceneId } = tBarTransitionRef.current;
+        tBarTransitionRef.current = null;
+        setTBarValue(0);
+        applyProgramPlaybackHooks(fromSceneId, toSceneId);
+        setProject((prev) => ({
+          ...prev,
+          programSceneId: toSceneId,
+          previewSceneId: fromSceneId,
+          fadeToBlackActive: false,
+        }));
+      } else if (value <= 0.01) {
+        tBarTransitionRef.current = null;
+        setTBarValue(0);
+      }
+    },
+    [applyProgramPlaybackHooks]
+  );
+
+  // Activación y detención de salida de proyección (abre página independiente en navegador o ventana en Electron)
+  const hasElectronBridge = Boolean(
+    typeof window !== 'undefined' &&
+      (window as unknown as { visionMixElectron?: { openOutputWindow?: unknown } })
+        .visionMixElectron?.openOutputWindow
+  );
+
+  const activateOutput = useCallback(async () => {
+    setOutputActive(true);
+    forceFrameSyncRef.current = true;
+    setProject((prev) => ({ ...prev, lastScreenId: selectedScreenId }));
+
+    try {
+      outputChannelRef.current?.postMessage({
+        type: 'control',
+        action: 'start',
+      } satisfies OutputChannelMessage);
+    } catch {
+      // Ignore channel transient errors
+    }
+
+    const electronBridge = (window as unknown as {
+      visionMixElectron?: { openOutputWindow: (id: string | null) => Promise<boolean> };
+    }).visionMixElectron;
+
+    if (electronBridge?.openOutputWindow) {
+      await electronBridge.openOutputWindow(selectedScreenId);
+    }
+  }, [selectedScreenId]);
+
+  const stopOutput = useCallback(async () => {
+    setOutputActive(false);
+    try {
+      outputChannelRef.current?.postMessage({
+        type: 'control',
+        action: 'stop',
+      } satisfies OutputChannelMessage);
+    } catch {
+      // Ignore
+    }
+
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
+
+    const electronBridge = (window as unknown as {
+      visionMixElectron?: { closeOutputWindow: () => Promise<boolean> };
+    }).visionMixElectron;
+    if (electronBridge?.closeOutputWindow) {
+      await electronBridge.closeOutputWindow();
+    }
+  }, []);
+
+  // BroadcastChannel bidireccional con reconexión automática y latido de página externa
+  useEffect(() => {
+    const channel = new BroadcastChannel(OUTPUT_CHANNEL_NAME);
+    outputChannelRef.current = channel;
+
+    channel.onmessage = (event: MessageEvent<OutputChannelMessage>) => {
+      const msg = event.data;
+      if (msg.type !== 'control') return;
+
+      if (msg.action === 'hello' || msg.action === 'pong' || msg.action === 'request_frame') {
+        lastProjectorSeenAtRef.current = Date.now();
+        setProjectorConnected(true);
+      }
+
+      if (msg.action === 'hello') {
+        setOutputActive(true);
+        forceFrameSyncRef.current = true;
+      } else if (msg.action === 'request_frame') {
+        forceFrameSyncRef.current = true;
+      }
+    };
+
+    const watchdog = window.setInterval(() => {
+      const alive = Date.now() - lastProjectorSeenAtRef.current < 3200;
+      setProjectorConnected(alive);
+      if (outputActiveRef.current) {
+        try {
+          channel.postMessage({
+            type: 'control',
+            action: 'ping',
+          } satisfies OutputChannelMessage);
+        } catch {
+          // Ignore
+        }
+      }
+    }, 1500);
+
+    return () => {
+      window.clearInterval(watchdog);
+      channel.close();
+      outputChannelRef.current = null;
+    };
+  }, []);
+
+  // Bucle principal del compositor (RAF en primer plano + Web Worker sin suspensión en segundo plano)
+  useEffect(() => {
+    if (!offscreenFromRef.current) {
+      offscreenFromRef.current = document.createElement('canvas');
+    }
+    if (!offscreenToRef.current) {
+      offscreenToRef.current = document.createElement('canvas');
+    }
+    if (!offscreenOutputRef.current) {
+      offscreenOutputRef.current = document.createElement('canvas');
+    }
+
+    let rafId = 0;
+    let lastRenderedAt = 0;
+    let lastOutputSentAt = 0;
+    let disposed = false;
+
+    const renderFrame = (now: number) => {
+      if (disposed) return;
+      if (now - lastRenderedAt < 14) return;
+      lastRenderedAt = now;
+
+      const curr = projectRef.current;
+      const srcMap = new Map(curr.sources.map((s) => [s.id, s]));
+
+      // 1. Render Preview Canvas
+      const pvwCanvas = previewCanvasRef.current;
+      if (pvwCanvas) {
+        const pvwCtx = pvwCanvas.getContext('2d');
+        const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
+        if (pvwCtx) {
+          renderSceneToCanvas(
+            pvwCtx,
+            pvwCanvas.width,
+            pvwCanvas.height,
+            pvwScene,
+            srcMap,
+            [],
+            [],
+            selectedLayerRef.current
+          );
+        }
+      }
+
+      // 2. Render Program Canvas (handling active transitions, T-Bar, or FTB)
+      const pgmCanvas = programCanvasRef.current;
+      if (pgmCanvas) {
+        const pgmCtx = pgmCanvas.getContext('2d');
+        if (pgmCtx) {
+          if (
+            offscreenFromRef.current!.width !== pgmCanvas.width ||
+            offscreenFromRef.current!.height !== pgmCanvas.height
+          ) {
+            offscreenFromRef.current!.width = pgmCanvas.width;
+            offscreenFromRef.current!.height = pgmCanvas.height;
+            offscreenToRef.current!.width = pgmCanvas.width;
+            offscreenToRef.current!.height = pgmCanvas.height;
+          }
+
+          const activeAuto = transitionRef.current;
+          const activeTBar = tBarTransitionRef.current;
+
+          if (activeAuto && activeAuto.active) {
+            const elapsed = now - activeAuto.startTime;
+            const progress = Math.min(1, elapsed / activeAuto.durationMs);
+            setTransitionProgress(progress);
+
+            const fromScene = curr.scenes.find((s) => s.id === activeAuto.fromSceneId);
+            const toScene = curr.scenes.find((s) => s.id === activeAuto.toSceneId);
+
+            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+            const toCtx = offscreenToRef.current!.getContext('2d')!;
+
+            renderSceneToCanvas(fromCtx, pgmCanvas.width, pgmCanvas.height, fromScene, srcMap);
+            renderSceneToCanvas(
+              toCtx,
+              pgmCanvas.width,
+              pgmCanvas.height,
+              toScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds
+            );
+
+            compositeTransition(
+              pgmCtx,
+              pgmCanvas.width,
+              pgmCanvas.height,
+              offscreenFromRef.current!,
+              offscreenToRef.current!,
+              activeAuto.type,
+              progress
+            );
+
+            if (progress >= 1) {
+              const completedFrom = activeAuto.fromSceneId;
+              const completedTo = activeAuto.toSceneId;
+              transitionRef.current = null;
+              setIsTransitioning(false);
+              setTransitionProgress(0);
+              setProject((prev) => ({
+                ...prev,
+                programSceneId: completedTo,
+                previewSceneId: completedFrom,
+                fadeToBlackActive: false,
+              }));
+            }
+          } else if (activeTBar && activeTBar.value > 0) {
+            const fromScene = curr.scenes.find((s) => s.id === activeTBar.fromSceneId);
+            const toScene = curr.scenes.find((s) => s.id === activeTBar.toSceneId);
+            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+            const toCtx = offscreenToRef.current!.getContext('2d')!;
+            renderSceneToCanvas(fromCtx, pgmCanvas.width, pgmCanvas.height, fromScene, srcMap);
+            renderSceneToCanvas(
+              toCtx,
+              pgmCanvas.width,
+              pgmCanvas.height,
+              toScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds
+            );
+            compositeTransition(
+              pgmCtx,
+              pgmCanvas.width,
+              pgmCanvas.height,
+              offscreenFromRef.current!,
+              offscreenToRef.current!,
+              curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType,
+              activeTBar.value
+            );
+          } else {
+            const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
+            renderSceneToCanvas(
+              pgmCtx,
+              pgmCanvas.width,
+              pgmCanvas.height,
+              pgmScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds
+            );
+            if (curr.fadeToBlackActive) {
+              pgmCtx.fillStyle = '#000000';
+              pgmCtx.fillRect(0, 0, pgmCanvas.width, pgmCanvas.height);
+            }
+          }
+        }
+      }
+
+      // 3. Render & Stream Full-Resolution Output (up to 8K UHD/DCI & Custom)
+      if (outputActiveRef.current && pgmCanvas) {
+        const mode: OutputContentMode = curr.fadeToBlackActive
+          ? 'BLACK'
+          : curr.outputContentMode;
+
+        const outRes = parseOutputResolution(
+          curr.outputResolution,
+          selectedScreenRef.current,
+          curr.resolution
+        );
+        const outCanvas = offscreenOutputRef.current!;
+        if (outCanvas.width !== outRes.width || outCanvas.height !== outRes.height) {
+          outCanvas.width = outRes.width;
+          outCanvas.height = outRes.height;
+        }
+        const outCtx = outCanvas.getContext('2d', {
+          alpha: false,
+          desynchronized: curr.performanceMode === 'gpu_max',
+        });
+        const activeAuto = transitionRef.current;
+        const activeTBar = tBarTransitionRef.current;
+
+        if (outCtx) {
+          if (mode === 'BLACK') {
+            outCtx.fillStyle = '#000000';
+            outCtx.fillRect(0, 0, outRes.width, outRes.height);
+          } else if (mode === 'PREVIEW') {
+            const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
+            renderSceneToCanvas(outCtx, outRes.width, outRes.height, pvwScene, srcMap);
+          } else if (mode === 'MULTIVIEW' && pvwCanvas) {
+            outCtx.fillStyle = '#0B0D12';
+            outCtx.fillRect(0, 0, outRes.width, outRes.height);
+            const pad = Math.round(outRes.width * 0.012);
+            const topW = Math.round((outRes.width - pad * 3) / 2);
+            const topH = Math.round(topW * (curr.resolution.height / curr.resolution.width));
+            outCtx.drawImage(pvwCanvas, pad, pad, topW, topH);
+            outCtx.strokeStyle = '#EA580C';
+            outCtx.lineWidth = Math.max(3, Math.round(outRes.width * 0.003));
+            outCtx.strokeRect(pad, pad, topW, topH);
+
+            outCtx.drawImage(pgmCanvas, pad * 2 + topW, pad, topW, topH);
+            outCtx.strokeStyle = '#16A34A';
+            outCtx.strokeRect(pad * 2 + topW, pad, topW, topH);
+
+            const cols = 4;
+            const thumbW = Math.round((outRes.width - pad * (cols + 1)) / cols);
+            const thumbH = Math.round(thumbW * (curr.resolution.height / curr.resolution.width));
+            const rowY = pad * 2 + topH;
+            curr.scenes.slice(0, cols).forEach((sc, idx) => {
+              const tx = pad + idx * (thumbW + pad);
+              outCtx.save();
+              outCtx.translate(tx, rowY);
+              renderSceneToCanvas(outCtx, thumbW, thumbH, sc, srcMap);
+              outCtx.strokeStyle =
+                sc.id === curr.programSceneId
+                  ? '#16A34A'
+                  : sc.id === curr.previewSceneId
+                  ? '#EA580C'
+                  : '#2F3542';
+              outCtx.lineWidth = Math.max(2, Math.round(outRes.width * 0.002));
+              outCtx.strokeRect(0, 0, thumbW, thumbH);
+              outCtx.restore();
+            });
+          } else if ((activeAuto && activeAuto.active) || (activeTBar && activeTBar.value > 0)) {
+            // During active transitions scale seamlessly from Program canvas
+            outCtx.drawImage(pgmCanvas, 0, 0, outRes.width, outRes.height);
+          } else {
+            // Native crisp full-resolution render (4K, 5K, 6K, 8K, or custom!)
+            const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
+            renderSceneToCanvas(
+              outCtx,
+              outRes.width,
+              outRes.height,
+              pgmScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds
+            );
+          }
+        }
+
+        if (fullscreenCanvasRef.current) {
+          if (
+            fullscreenCanvasRef.current.width !== outRes.width ||
+            fullscreenCanvasRef.current.height !== outRes.height
+          ) {
+            fullscreenCanvasRef.current.width = outRes.width;
+            fullscreenCanvasRef.current.height = outRes.height;
+          }
+          const fsCtx = fullscreenCanvasRef.current.getContext('2d', {
+            alpha: false,
+            desynchronized: curr.performanceMode === 'gpu_max',
+          });
+          fsCtx?.drawImage(outCanvas, 0, 0, outRes.width, outRes.height);
+        }
+
+        // Envío estable en tiempo real por BroadcastChannel (con respaldo si createImageBitmap falla)
+        const pixelCount = outRes.width * outRes.height;
+        const minIntervalMs =
+          pixelCount > 16_000_000 ? 66 : pixelCount > 8_000_000 ? 45 : 33;
+        const shouldForceSync = forceFrameSyncRef.current;
+        if (
+          (shouldForceSync || now - lastOutputSentAt >= minIntervalMs) &&
+          outputChannelRef.current &&
+          !pendingBitmapRef.current
+        ) {
+          forceFrameSyncRef.current = false;
+          lastOutputSentAt = now;
+
+          if (typeof createImageBitmap === 'function') {
+            pendingBitmapRef.current = true;
+            void createImageBitmap(outCanvas)
+              .then((bitmap) => {
+                try {
+                  outputChannelRef.current?.postMessage({
+                    type: 'frame',
+                    bitmap,
+                    mode,
+                    width: outRes.width,
+                    height: outRes.height,
+                    timestamp: now,
+                  } satisfies OutputChannelMessage);
+                } finally {
+                  bitmap.close();
+                }
+              })
+              .catch(() => {
+                try {
+                  const dataUrl = outCanvas.toDataURL('image/webp', 0.9);
+                  outputChannelRef.current?.postMessage({
+                    type: 'frame',
+                    dataUrl,
+                    mode,
+                    width: outRes.width,
+                    height: outRes.height,
+                    timestamp: now,
+                  } satisfies OutputChannelMessage);
+                } catch {
+                  // Ignore fallback encode failures
+                }
+              })
+              .finally(() => {
+                pendingBitmapRef.current = false;
+              });
+          } else {
+            try {
+              const dataUrl = outCanvas.toDataURL('image/webp', 0.9);
+              outputChannelRef.current.postMessage({
+                type: 'frame',
+                dataUrl,
+                mode,
+                width: outRes.width,
+                height: outRes.height,
+                timestamp: now,
+              } satisfies OutputChannelMessage);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    };
+
+    const rafLoop = (now: number) => {
+      if (disposed) return;
+      renderFrame(now);
+      rafId = requestAnimationFrame(rafLoop);
+    };
+
+    rafId = requestAnimationFrame(rafLoop);
+
+    // Reloj Web Worker para mantener 30-60fps reales incluso si esta pestaña queda en segundo plano
+    const stopWorkerClock = startBackgroundFrameClock(30, () => {
+      if (disposed) return;
+      const now = performance.now();
+      if (outputActiveRef.current && (document.hidden || now - lastRenderedAt >= 45)) {
+        renderFrame(now);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      stopWorkerClock();
+    };
+  }, []);
+
+  // Keyboard Shortcuts + SW Ponchador Hotkeys Handler
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
+      const binding = projectRef.current.shortcuts.find(
+        (s) => s.key.toLowerCase() === e.key.toLowerCase()
+      );
+      if (binding) {
+        e.preventDefault();
+        switch (binding.action) {
+          case 'CUT':
+            executeCut();
+            break;
+          case 'FADE':
+            executeAutoTransition('FADE');
+            break;
+          case 'FTB':
+            setProject((prev) => ({
+              ...prev,
+              fadeToBlackActive: !prev.fadeToBlackActive,
+            }));
+            break;
+          case 'TOGGLE_OUTPUT':
+            if (outputActiveRef.current) void stopOutput();
+            else void activateOutput();
+            break;
+          case 'PLAY_PAUSE':
+            if (selectedSourceId) {
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) => {
+                  if (s.id !== selectedSourceId) return s;
+                  const nextPlaying = !s.playback.playing;
+                  mediaRegistry.setPlaying(s.id, nextPlaying, s.audio);
+                  return { ...s, playback: { ...s.playback, playing: nextPlaying } };
+                }),
+              }));
+            }
+            break;
+          case 'EXIT_FULLSCREEN':
+            if (document.fullscreenElement) {
+              void document.exitFullscreen();
+            }
+            break;
+        }
+        return;
+      }
+
+      if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+        const keyUpper = e.key.toUpperCase();
+        const matchedScene = projectRef.current.scenes.find(
+          (sc) => sc.hotkey?.toUpperCase() === keyUpper
+        );
+        if (matchedScene) {
+          e.preventDefault();
+          handlePunchScene(matchedScene.id);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activateOutput,
+    executeAutoTransition,
+    executeCut,
+    handlePunchScene,
+    selectedSourceId,
+    stopOutput,
+  ]);
+
+  // Project Operations
+  const handleNewProject = () => {
+    project.sources.forEach((s) => mediaRegistry.disposeSource(s.id));
+    const fresh = createDefaultProject();
+    setProject(fresh);
+    setSelectedLayerId(null);
+    setSelectedSourceId(fresh.sources[0]?.id || null);
+  };
+
+  const handleImportProject = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as StudioProject;
+      if (!parsed.scenes || !parsed.sources) return;
+      project.sources.forEach((s) => mediaRegistry.disposeSource(s.id));
+      setProject(parsed);
+      setSelectedLayerId(null);
+      setSelectedSourceId(parsed.sources[0]?.id || null);
+    } catch (err) {
+      console.error('Error al importar proyecto:', err);
+    }
+  };
+
+  // Scene Operations
+  const handleCreateScene = (name: string, category: SceneCategory) => {
+    setProject((prev) => {
+      const usedKeys = new Set(
+        prev.scenes.map((s) => s.hotkey?.toUpperCase()).filter(Boolean)
+      );
+      const nextFreeNum = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].find(
+        (k) => !usedKeys.has(k)
+      );
+      const newScene: Scene = {
+        id: `scene_${Date.now()}`,
+        name,
+        category,
+        layers: [],
+        hotkey: nextFreeNum,
+      };
+      return {
+        ...prev,
+        scenes: [...prev.scenes, newScene],
+        previewSceneId: newScene.id,
+      };
+    });
+    setSelectedLayerId(null);
+  };
+
+  const handleDuplicateScene = (sceneId: string) => {
+    setProject((prev) => {
+      const target = prev.scenes.find((s) => s.id === sceneId);
+      if (!target) return prev;
+      const usedKeys = new Set(
+        prev.scenes.map((s) => s.hotkey?.toUpperCase()).filter(Boolean)
+      );
+      const nextFreeNum = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].find(
+        (k) => !usedKeys.has(k)
+      );
+      const copy: Scene = {
+        ...target,
+        id: `scene_${Date.now()}`,
+        name: `${target.name} (Copia)`,
+        hotkey: nextFreeNum,
+        layers: target.layers.map((l, idx) => ({
+          ...l,
+          id: `lyr_${Date.now()}_${idx}`,
+        })),
+      };
+      return {
+        ...prev,
+        scenes: [...prev.scenes, copy],
+        previewSceneId: copy.id,
+      };
+    });
+  };
+
+  const handleMoveScene = (sceneId: string, dir: -1 | 1) => {
+    setProject((prev) => {
+      const idx = prev.scenes.findIndex((s) => s.id === sceneId);
+      const target = idx + dir;
+      if (idx < 0 || target < 0 || target >= prev.scenes.length) return prev;
+      const next = [...prev.scenes];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return { ...prev, scenes: next };
+    });
+  };
+
+  const handleDeleteScene = (sceneId: string) => {
+    setProject((prev) => {
+      if (prev.scenes.length <= 1) return prev;
+      const remaining = prev.scenes.filter((s) => s.id !== sceneId);
+      return {
+        ...prev,
+        scenes: remaining,
+        previewSceneId:
+          prev.previewSceneId === sceneId ? remaining[0].id : prev.previewSceneId,
+        programSceneId:
+          prev.programSceneId === sceneId ? remaining[0].id : prev.programSceneId,
+      };
+    });
+  };
+
+  const handleAddSourceToScene = (sceneId: string, sourceId: string) => {
+    const src = sourcesMap.get(sourceId);
+    if (!src) return;
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) => {
+        if (scene.id !== sceneId) return scene;
+        const maxZ = scene.layers.reduce((m, l) => Math.max(m, l.zIndex), -1);
+        const isLower =
+          src.type === 'text' &&
+          (src.textConfig?.kind === 'lower_third' || src.textConfig?.kind === 'preacher');
+        const newLayer: SceneLayer = {
+          id: `lyr_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          sourceId: src.id,
+          name: src.name,
+          x: isLower ? 0.05 : src.type === 'text' ? 0.1 : 0,
+          y: isLower ? 0.74 : src.type === 'text' ? 0.25 : 0,
+          width: isLower ? 0.6 : src.type === 'text' ? 0.8 : 1,
+          height: isLower ? 0.18 : src.type === 'text' ? 0.5 : 1,
+          rotation: 0,
+          opacity: 1,
+          crop: { top: 0, right: 0, bottom: 0, left: 0 },
+          visible: true,
+          locked: false,
+          zIndex: maxZ + 1,
+        };
+        setSelectedLayerId(newLayer.id);
+        return { ...scene, layers: [...scene.layers, newLayer] };
+      }),
+    }));
+  };
+
+  const handleUpdateLayer = (sceneId: string, layerId: string, patch: Partial<SceneLayer>) => {
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) =>
+        scene.id === sceneId
+          ? {
+              ...scene,
+              layers: scene.layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l)),
+            }
+          : scene
+      ),
+    }));
+  };
+
+  const handleMoveLayerOrder = (sceneId: string, layerId: string, dir: 1 | -1) => {
+    setProject((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) => {
+        if (scene.id !== sceneId) return scene;
+        const sorted = [...scene.layers].sort((a, b) => a.zIndex - b.zIndex);
+        const idx = sorted.findIndex((l) => l.id === layerId);
+        const swapIdx = idx + dir;
+        if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return scene;
+        [sorted[idx], sorted[swapIdx]] = [sorted[swapIdx], sorted[idx]];
+        return {
+          ...scene,
+          layers: sorted.map((l, i) => ({ ...l, zIndex: i })),
+        };
+      }),
+    }));
+  };
+
+  // Source Routing from Inputs Dock / Multiview
+  const handleSendSourceToPreview = (sourceId: string) => {
+    const src = sourcesMap.get(sourceId);
+    if (!src) return;
+    // Find existing scene containing this source, or create/assign a quick scene or add layer to current preview
+    const existingScene = project.scenes.find(
+      (sc) => sc.layers.length === 1 && sc.layers[0].sourceId === sourceId
+    );
+    if (existingScene) {
+      setProject((prev) => ({ ...prev, previewSceneId: existingScene.id }));
+      setSelectedLayerId(existingScene.layers[0].id);
+      return;
+    }
+    const newScene: Scene = {
+      id: `scene_src_${Date.now()}`,
+      name: src.name,
+      category: 'General',
+      layers: [
+        {
+          id: `lyr_${Date.now()}`,
+          sourceId: src.id,
+          name: src.name,
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          rotation: 0,
+          opacity: 1,
+          crop: { top: 0, right: 0, bottom: 0, left: 0 },
+          visible: true,
+          locked: false,
+          zIndex: 0,
+        },
+      ],
+    };
+    setProject((prev) => ({
+      ...prev,
+      scenes: [...prev.scenes, newScene],
+      previewSceneId: newScene.id,
+    }));
+    setSelectedLayerId(newScene.layers[0].id);
+  };
+
+  const handleSendSourceToProgram = (sourceId: string) => {
+    const src = sourcesMap.get(sourceId);
+    if (!src) return;
+    const existingScene = project.scenes.find(
+      (sc) => sc.layers.length === 1 && sc.layers[0].sourceId === sourceId
+    );
+    if (existingScene) {
+      executeCut(existingScene.id);
+      return;
+    }
+    const newScene: Scene = {
+      id: `scene_src_${Date.now()}`,
+      name: src.name,
+      category: 'General',
+      layers: [
+        {
+          id: `lyr_${Date.now()}`,
+          sourceId: src.id,
+          name: src.name,
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          rotation: 0,
+          opacity: 1,
+          crop: { top: 0, right: 0, bottom: 0, left: 0 },
+          visible: true,
+          locked: false,
+          zIndex: 0,
+        },
+      ],
+    };
+    setProject((prev) => ({
+      ...prev,
+      scenes: [...prev.scenes, newScene],
+    }));
+    applyProgramPlaybackHooks(project.programSceneId, newScene.id);
+    setProject((prev) => ({
+      ...prev,
+      programSceneId: newScene.id,
+      fadeToBlackActive: false,
+    }));
+  };
+
+  const handleAddSource = (source: MediaSource, addToPreview: boolean) => {
+    setProject((prev) => {
+      const nextSources = [...prev.sources, source];
+      let nextScenes = prev.scenes;
+      if (addToPreview) {
+        nextScenes = prev.scenes.map((sc) => {
+          if (sc.id !== prev.previewSceneId) return sc;
+          const maxZ = sc.layers.reduce((m, l) => Math.max(m, l.zIndex), -1);
+          const isFloating = source.type === 'text' || source.type === 'clock';
+          const layer: SceneLayer = {
+            id: `lyr_${Date.now()}`,
+            sourceId: source.id,
+            name: source.name,
+            x: isFloating ? 0.15 : 0,
+            y: isFloating ? 0.25 : 0,
+            width: isFloating ? 0.7 : 1,
+            height: isFloating ? 0.5 : 1,
+            rotation: 0,
+            opacity: 1,
+            crop: { top: 0, right: 0, bottom: 0, left: 0 },
+            visible: true,
+            locked: false,
+            zIndex: maxZ + 1,
+          };
+          setSelectedLayerId(layer.id);
+          return { ...sc, layers: [...sc.layers, layer] };
+        });
+      }
+      return { ...prev, sources: nextSources, scenes: nextScenes };
+    });
+    setSelectedSourceId(source.id);
+  };
+
+  const handleCreateQuickTimer = (
+    source: MediaSource,
+    target: 'preview' | 'overlay' | 'program'
+  ) => {
+    if (target === 'overlay') {
+      const ovId = `ov_timer_${Date.now()}`;
+      const newOverlay: SceneLayer = {
+        id: ovId,
+        sourceId: source.id,
+        name: source.name,
+        x: 0.68,
+        y: 0.04,
+        width: 0.28,
+        height: 0.22,
+        rotation: 0,
+        opacity: 1,
+        crop: { top: 0, right: 0, bottom: 0, left: 0 },
+        visible: true,
+        locked: false,
+        zIndex: 100 + project.overlays.length,
+      };
+      setProject((prev) => ({
+        ...prev,
+        sources: [...prev.sources, source],
+        overlays: [...prev.overlays, newOverlay],
+        activeOverlayIds: [...prev.activeOverlayIds, ovId],
+      }));
+      setSelectedSourceId(source.id);
+      return;
+    }
+
+    if (target === 'program') {
+      const newScene: Scene = {
+        id: `scene_timer_${Date.now()}`,
+        name: source.name,
+        category: 'General',
+        layers: [
+          {
+            id: `lyr_${Date.now()}`,
+            sourceId: source.id,
+            name: source.name,
+            x: 0.15,
+            y: 0.22,
+            width: 0.7,
+            height: 0.56,
+            rotation: 0,
+            opacity: 1,
+            crop: { top: 0, right: 0, bottom: 0, left: 0 },
+            visible: true,
+            locked: false,
+            zIndex: 0,
+          },
+        ],
+      };
+      setProject((prev) => ({
+        ...prev,
+        sources: [...prev.sources, source],
+        scenes: [...prev.scenes, newScene],
+        programSceneId: newScene.id,
+        fadeToBlackActive: false,
+      }));
+      setSelectedSourceId(source.id);
+      return;
+    }
+
+    handleAddSource(source, true);
+  };
+
+  const handleDeleteSource = (sourceId: string) => {
+    mediaRegistry.disposeSource(sourceId);
+    setProject((prev) => ({
+      ...prev,
+      sources: prev.sources.filter((s) => s.id !== sourceId),
+      scenes: prev.scenes.map((sc) => ({
+        ...sc,
+        layers: sc.layers.filter((l) => l.sourceId !== sourceId),
+      })),
+      overlays: prev.overlays.filter((o) => o.sourceId !== sourceId),
+    }));
+  };
+
+  const settingsSource = useMemo(
+    () => project.sources.find((s) => s.id === settingsSourceId) || null,
+    [project.sources, settingsSourceId]
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#111317] text-[#E6E8EC] overflow-hidden">
+      {/* Top Bar */}
+      <TopToolbar
+        projectName={project.name}
+        onRenameProject={(name) => setProject((prev) => ({ ...prev, name }))}
+        onNewProject={handleNewProject}
+        onSaveProject={() => {
+          saveProjectAutosave(project);
+          setLastSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        }}
+        onExportProject={() => exportProjectToJsonFile(project)}
+        onImportProject={(file) => void handleImportProject(file)}
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        outputActive={outputActive}
+        projectorConnected={projectorConnected}
+        hasElectronBridge={hasElectronBridge}
+        onActivateOutput={() => void activateOutput()}
+        onStopOutput={() => void stopOutput()}
+        onOpenScreenModal={() => setScreenModalOpen(true)}
+        onOpenShortcutsModal={() => setShortcutsModalOpen(true)}
+        onOpenGuideModal={() => setGuideModalOpen(true)}
+        onOpenHardwareModal={() => setHardwareModalOpen(true)}
+        selectedScreen={selectedScreen}
+        screensCount={screens.length}
+        outputContentMode={project.outputContentMode}
+        projectResolution={project.resolution}
+        outputResolution={project.outputResolution}
+        lastSavedAt={lastSavedAt}
+      />
+
+      {/* Recovery / Screen Disconnect Banners */}
+      {showRecoveryBanner && (
+        <div className="bg-[#1F2430] border-b border-[#F59E0B]/50 px-4 py-1.5 flex items-center justify-between text-xs shrink-0">
+          <div className="flex items-center gap-2 text-[#FDE68A]">
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Se ha restaurado automáticamente tu última sesión tras un cierre previo.</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowRecoveryBanner(false)}
+              className="px-2 py-0.5 rounded bg-[#2D3342] hover:bg-[#3A4254] text-white"
+            >
+              Continuar con sesión restaurada
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleNewProject();
+                setShowRecoveryBanner(false);
+              }}
+              className="px-2 py-0.5 rounded bg-[#151820] hover:bg-[#222734] text-[#9CA3AF]"
+            >
+              Iniciar proyecto limpio
+            </button>
+          </div>
+        </div>
+      )}
+
+      {disconnectAlert && (
+        <div className="bg-[#451A1A] border-b border-[#EF4444]/60 px-4 py-1.5 flex items-center justify-between text-xs shrink-0">
+          <div className="flex items-center gap-2 text-[#FCA5A5]">
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>{disconnectAlert}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setScreenModalOpen(true)}
+              className="px-2.5 py-0.5 rounded bg-[#DC2626] text-white font-semibold"
+            >
+              Elegir otra pantalla
+            </button>
+            <button
+              type="button"
+              onClick={() => setDisconnectAlert(null)}
+              className="p-1 text-[#FCA5A5] hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      {viewMode === 'multiview' ? (
+        <MultiviewGrid
+          previewCanvasRef={previewCanvasRef}
+          programCanvasRef={programCanvasRef}
+          scenes={project.scenes}
+          sources={project.sources}
+          overlays={project.overlays}
+          activeOverlayIds={project.activeOverlayIds}
+          previewSceneId={project.previewSceneId}
+          programSceneId={project.programSceneId}
+          previewSourceIds={previewSourceIds}
+          programSourceIds={programSourceIds}
+          previewSceneName={previewScene?.name || 'Vista Previa'}
+          programSceneName={programScene?.name || 'Programa'}
+          resolution={project.resolution}
+          punchMode={multiviewPunchMode}
+          onChangePunchMode={setMultiviewPunchMode}
+          transitionType={project.transitionType}
+          transitionDurationMs={project.transitionDurationMs}
+          fadeToBlackActive={project.fadeToBlackActive}
+          onPunchScene={handlePunchScene}
+          onAssignSceneHotkey={handleAssignSceneHotkey}
+          onAutoAssignHotkeys={handleAutoAssignHotkeys}
+          onTakeCut={() => executeCut()}
+          onAutoTransition={() => executeAutoTransition()}
+          onToggleFadeToBlack={() =>
+            setProject((prev) => ({
+              ...prev,
+              fadeToBlackActive: !prev.fadeToBlackActive,
+            }))
+          }
+          onCreateSceneQuick={() =>
+            handleCreateScene(`Escena ${project.scenes.length + 1}`, 'General')
+          }
+          onSendSourceToPreview={handleSendSourceToPreview}
+        />
+      ) : (
+        <div className="flex-1 flex flex-col min-h-0">
+          {/* Upper Studio Row: Scene Manager | Preview | Transitions | Program | Audio Mixer */}
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            <SceneManagerPanel
+              scenes={project.scenes}
+              sources={project.sources}
+              previewSceneId={project.previewSceneId}
+              programSceneId={project.programSceneId}
+              selectedLayerId={selectedLayerId}
+              onSelectPreviewScene={(sceneId) => {
+                setProject((prev) => ({ ...prev, previewSceneId: sceneId }));
+                setSelectedLayerId(null);
+              }}
+              onSendSceneDirectProgram={(sceneId) => executeCut(sceneId)}
+              onCreateScene={handleCreateScene}
+              onDuplicateScene={handleDuplicateScene}
+              onRenameScene={(sceneId, name) =>
+                setProject((prev) => ({
+                  ...prev,
+                  scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, name } : s)),
+                }))
+              }
+              onDeleteScene={handleDeleteScene}
+              onMoveScene={handleMoveScene}
+              onSelectLayer={setSelectedLayerId}
+              onAddSourceToScene={handleAddSourceToScene}
+              onUpdateLayer={handleUpdateLayer}
+              onDeleteLayer={(sceneId, layerId) => {
+                setProject((prev) => ({
+                  ...prev,
+                  scenes: prev.scenes.map((sc) =>
+                    sc.id === sceneId
+                      ? { ...sc, layers: sc.layers.filter((l) => l.id !== layerId) }
+                      : sc
+                  ),
+                }));
+                if (selectedLayerId === layerId) setSelectedLayerId(null);
+              }}
+              onMoveLayerOrder={handleMoveLayerOrder}
+            />
+
+            {/* Center Monitors & Transition Rack */}
+            <main className="flex-1 min-w-0 p-2 flex items-stretch gap-2 bg-[#111317]">
+              <div className="flex-1 min-w-0">
+                <PreviewMonitor
+                  canvasRef={previewCanvasRef}
+                  scene={previewScene}
+                  selectedLayerId={selectedLayerId}
+                  onSelectLayer={setSelectedLayerId}
+                  onUpdateLayerTransform={(layerId, patch) => {
+                    if (previewScene) handleUpdateLayer(previewScene.id, layerId, patch);
+                  }}
+                  resolution={project.resolution}
+                  performanceMode={project.performanceMode}
+                />
+              </div>
+
+              <TransitionCenter
+                selectedTransition={project.transitionType}
+                onSelectTransition={(transitionType) =>
+                  setProject((prev) => ({ ...prev, transitionType }))
+                }
+                durationMs={project.transitionDurationMs}
+                onChangeDurationMs={(transitionDurationMs) =>
+                  setProject((prev) => ({ ...prev, transitionDurationMs }))
+                }
+                fadeToBlackActive={project.fadeToBlackActive}
+                onToggleFadeToBlack={() =>
+                  setProject((prev) => ({
+                    ...prev,
+                    fadeToBlackActive: !prev.fadeToBlackActive,
+                  }))
+                }
+                onTakeCut={() => executeCut()}
+                onAutoTransition={() => executeAutoTransition()}
+                tBarValue={tBarValue}
+                onChangeTBar={handleTBarChange}
+                transitionProgress={transitionProgress}
+                isTransitioning={isTransitioning}
+              />
+
+              <div className="flex-1 min-w-0">
+                <ProgramMonitor
+                  canvasRef={programCanvasRef}
+                  scene={programScene}
+                  fadeToBlackActive={project.fadeToBlackActive}
+                  outputActive={outputActive}
+                  overlays={project.overlays}
+                  activeOverlayIds={project.activeOverlayIds}
+                  onToggleOverlay={(ovId) =>
+                    setProject((prev) => {
+                      const active = prev.activeOverlayIds.includes(ovId);
+                      return {
+                        ...prev,
+                        activeOverlayIds: active
+                          ? prev.activeOverlayIds.filter((id) => id !== ovId)
+                          : [...prev.activeOverlayIds, ovId],
+                      };
+                    })
+                  }
+                  resolution={project.resolution}
+                  outputResolutionLabel={`${resolvedOutputSize.width}×${resolvedOutputSize.height}`}
+                  performanceMode={project.performanceMode}
+                />
+              </div>
+            </main>
+
+            <AudioMixerPanel
+              sources={project.sources}
+              activeProgramSourceIds={programSourceIds}
+              masterVolume={project.masterVolume}
+              masterMuted={project.masterMuted}
+              onChangeMasterVolume={(masterVolume) =>
+                setProject((prev) => ({ ...prev, masterVolume }))
+              }
+              onToggleMasterMute={() =>
+                setProject((prev) => ({ ...prev, masterMuted: !prev.masterMuted }))
+              }
+              onUpdateSourceAudio={(sourceId, patch) =>
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) =>
+                    s.id === sourceId ? { ...s, audio: { ...s.audio, ...patch } } : s
+                  ),
+                }))
+              }
+              onToggleSourcePlay={(sourceId) =>
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) => {
+                    if (s.id !== sourceId) return s;
+                    const nextPlaying = !s.playback.playing;
+                    mediaRegistry.setPlaying(s.id, nextPlaying, s.audio);
+                    return { ...s, playback: { ...s.playback, playing: nextPlaying } };
+                  }),
+                }))
+              }
+            />
+          </div>
+
+          {/* Bottom Inputs Dock */}
+          <InputsDock
+            sources={project.sources}
+            selectedSourceId={selectedSourceId}
+            previewSourceIds={previewSourceIds}
+            programSourceIds={programSourceIds}
+            onSelectSource={setSelectedSourceId}
+            onOpenAddModal={(presetType) => {
+              setAddSourceInitialType(presetType);
+              setAddSourceOpen(true);
+            }}
+            onOpenQuickTimer={() => setQuickTimerOpen(true)}
+            onSendSourceToPreview={handleSendSourceToPreview}
+            onSendSourceToProgram={handleSendSourceToProgram}
+            onRenameSource={(sourceId, name) =>
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, name } : s)),
+              }))
+            }
+            onDeleteSource={handleDeleteSource}
+            onTogglePlay={(sourceId) =>
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) => {
+                  if (s.id !== sourceId) return s;
+                  const nextPlaying = !s.playback.playing;
+                  mediaRegistry.setPlaying(s.id, nextPlaying, s.audio);
+                  return { ...s, playback: { ...s.playback, playing: nextPlaying } };
+                }),
+              }))
+            }
+            onStopSource={(sourceId) => {
+              mediaRegistry.setPlaying(sourceId, false);
+              mediaRegistry.seekSource(sourceId, 0);
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) =>
+                  s.id === sourceId
+                    ? { ...s, playback: { ...s.playback, playing: false, currentTime: 0 } }
+                    : s
+                ),
+              }));
+            }}
+            onRestartSource={(sourceId) => {
+              mediaRegistry.seekSource(sourceId, 0);
+              const src = sourcesMap.get(sourceId);
+              mediaRegistry.setPlaying(sourceId, true, src?.audio);
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) =>
+                  s.id === sourceId
+                    ? { ...s, playback: { ...s.playback, playing: true, currentTime: 0 } }
+                    : s
+                ),
+              }));
+            }}
+            onSeekSource={(sourceId, time) => {
+              mediaRegistry.seekSource(sourceId, time);
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) =>
+                  s.id === sourceId
+                    ? { ...s, playback: { ...s.playback, currentTime: time } }
+                    : s
+                ),
+              }));
+            }}
+            onUpdateSource={(sourceId, patch) =>
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
+              }))
+            }
+            onEditSourceSettings={(sourceId) => setSettingsSourceId(sourceId)}
+          />
+        </div>
+      )}
+
+      {/* Modals */}
+      <AddSourceModal
+        open={addSourceOpen}
+        initialType={addSourceInitialType}
+        onClose={() => setAddSourceOpen(false)}
+        onAddSource={handleAddSource}
+      />
+
+      <QuickTimerModal
+        open={quickTimerOpen}
+        onClose={() => setQuickTimerOpen(false)}
+        onCreateTimer={handleCreateQuickTimer}
+      />
+
+      <HardwareResourcesModal
+        open={hardwareModalOpen}
+        onClose={() => setHardwareModalOpen(false)}
+        performanceMode={project.performanceMode}
+        onChangePerformanceMode={(performanceMode) =>
+          setProject((prev) => ({ ...prev, performanceMode }))
+        }
+        sources={project.sources}
+      />
+
+      <SourceSettingsModal
+        source={settingsSource}
+        onClose={() => setSettingsSourceId(null)}
+        onUpdateSource={(sourceId, patch) =>
+          setProject((prev) => ({
+            ...prev,
+            sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
+          }))
+        }
+      />
+
+      <ScreenOutputModal
+        open={screenModalOpen}
+        onClose={() => setScreenModalOpen(false)}
+        screens={screens}
+        permissionState={screenPermState}
+        selectedScreenId={selectedScreenId}
+        onSelectScreen={(id) => {
+          setSelectedScreenId(id);
+          setDisconnectAlert(null);
+          setProject((prev) => ({ ...prev, lastScreenId: id }));
+        }}
+        onRefreshScreens={(reqPerm) => void refreshScreens(reqPerm)}
+        projectResolution={project.resolution}
+        onChangeProjectResolution={(resolution) =>
+          setProject((prev) => ({ ...prev, resolution }))
+        }
+        outputResolution={project.outputResolution}
+        onChangeOutputResolution={(outputResolution) =>
+          setProject((prev) => ({ ...prev, outputResolution }))
+        }
+        outputContentMode={project.outputContentMode}
+        onChangeOutputContentMode={(outputContentMode) =>
+          setProject((prev) => ({ ...prev, outputContentMode }))
+        }
+        outputActive={outputActive}
+        onActivateOutput={() => void activateOutput()}
+        onStopOutput={() => void stopOutput()}
+        disconnectAlert={disconnectAlert}
+      />
+
+      <ShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+        shortcuts={project.shortcuts}
+        onSaveShortcuts={(shortcuts: ShortcutBinding[]) =>
+          setProject((prev) => ({ ...prev, shortcuts }))
+        }
+      />
+
+      <DesktopGuideModal
+        open={guideModalOpen}
+        onClose={() => setGuideModalOpen(false)}
+      />
+    </div>
+  );
+};

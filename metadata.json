@@ -1,0 +1,9 @@
+{
+  "name": "VISION MIX STUDIO",
+  "description": "Sistema profesional de producción y proyección audiovisual en tiempo real con Preview, Program, transiciones, mezclador de audio y salida a pantalla secundaria.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": []
+}
