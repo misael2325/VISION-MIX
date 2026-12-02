@@ -37,6 +37,7 @@ interface MultiviewGridProps {
   onToggleFadeToBlack: () => void;
   onCreateSceneQuick: () => void;
   onSendSourceToPreview: (sourceId: string) => void;
+  onSendSourceToProgram: (sourceId: string) => void;
 }
 
 const MultiviewSceneTile: React.FC<{
@@ -89,7 +90,7 @@ const MultiviewSceneTile: React.FC<{
           );
         }
       }
-      timer = window.setTimeout(draw, 140);
+      timer = window.setTimeout(draw, 180);
     };
 
     draw();
@@ -213,8 +214,20 @@ const MultiviewSourceTile: React.FC<{
   index: number;
   inPreview: boolean;
   inProgram: boolean;
-  onSelect: () => void;
-}> = ({ source, index, inPreview, inProgram, onSelect }) => {
+  punchMode: MultiviewPunchMode;
+  onPunchSource: () => void;
+  onSendPreview: () => void;
+  onSendProgram: () => void;
+}> = ({
+  source,
+  index,
+  inPreview,
+  inProgram,
+  punchMode,
+  onPunchSource,
+  onSendPreview,
+  onSendProgram,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [dbPct, setDbPct] = useState(0);
 
@@ -232,10 +245,13 @@ const MultiviewSourceTile: React.FC<{
           renderSourceIntoRect(ctx, source, canvas.width, canvas.height);
         }
       }
-      const lvl = audioEngine.getChannelMeters(source.id);
-      const maxDb = Math.max(lvl.leftDb, lvl.rightDb);
-      setDbPct(Math.max(0, Math.min(100, ((maxDb + 60) / 60) * 100)));
-      timer = window.setTimeout(draw, 140);
+      if (source.audio.enabled) {
+        const lvl = audioEngine.getChannelMeters(source.id);
+        const maxDb = Math.max(lvl.leftDb, lvl.rightDb);
+        const nextPct = Math.round(Math.max(0, Math.min(100, ((maxDb + 60) / 60) * 100)));
+        setDbPct((prev) => (Math.abs(prev - nextPct) >= 2 ? nextPct : prev));
+      }
+      timer = window.setTimeout(draw, 180);
     };
     draw();
     return () => {
@@ -244,12 +260,21 @@ const MultiviewSourceTile: React.FC<{
     };
   }, [source]);
 
+  const hint =
+    punchMode === 'preview'
+      ? 'Clic para cargar esta entrada en Vista Previa'
+      : 'Clic para proyectar esta entrada directamente en Programa';
+
   return (
-    <button
-      type="button"
-      onClick={onSelect}
-      title="Clic para enviar esta entrada a Preview"
-      className={`group relative rounded overflow-hidden bg-[#0E1015] border-2 text-left transition-colors ${
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onPunchSource}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') onPunchSource();
+      }}
+      title={hint}
+      className={`group relative rounded overflow-hidden bg-[#0E1015] border-2 text-left transition-colors cursor-pointer select-none ${
         inProgram
           ? 'border-[#16A34A]'
           : inPreview
@@ -257,6 +282,39 @@ const MultiviewSourceTile: React.FC<{
           : 'border-[#272B35] hover:border-[#64748B]'
       }`}
     >
+      <div className="absolute top-1.5 right-1.5 z-10 flex items-center gap-1 opacity-90 group-hover:opacity-100">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSendPreview();
+          }}
+          title="Enviar entrada a Vista Previa"
+          className={`px-1.5 py-0.5 rounded-xs text-[10px] font-bold border transition-colors ${
+            inPreview
+              ? 'bg-[#EA580C] border-[#F97316] text-white'
+              : 'bg-[#14171E]/90 border-[#383F4E] text-[#CBD5E1] hover:bg-[#EA580C] hover:text-white'
+          }`}
+        >
+          PREV
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSendProgram();
+          }}
+          title="Proyectar entrada directo a Programa"
+          className={`px-1.5 py-0.5 rounded-xs text-[10px] font-bold border transition-colors ${
+            inProgram
+              ? 'bg-[#16A34A] border-[#22C55E] text-white'
+              : 'bg-[#14171E]/90 border-[#383F4E] text-[#CBD5E1] hover:bg-[#16A34A] hover:text-white'
+          }`}
+        >
+          PROG
+        </button>
+      </div>
+
       <canvas
         ref={canvasRef}
         width={320}
@@ -265,7 +323,7 @@ const MultiviewSourceTile: React.FC<{
       />
 
       {source.audio.enabled && (
-        <div className="absolute right-1.5 top-2 bottom-7 w-1.5 bg-black/70 rounded-xs overflow-hidden flex flex-col justify-end">
+        <div className="absolute left-1.5 top-2 bottom-7 w-1.5 bg-black/70 rounded-xs overflow-hidden flex flex-col justify-end">
           <div
             className="w-full"
             style={{
@@ -302,7 +360,7 @@ const MultiviewSourceTile: React.FC<{
             : 'INACTIVA'}
         </span>
       </div>
-    </button>
+    </div>
   );
 };
 
@@ -333,6 +391,7 @@ export const MultiviewGrid: React.FC<MultiviewGridProps> = ({
   onToggleFadeToBlack,
   onCreateSceneQuick,
   onSendSourceToPreview,
+  onSendSourceToProgram,
 }) => {
   const mvPreviewRef = useRef<HTMLCanvasElement>(null);
   const mvProgramRef = useRef<HTMLCanvasElement>(null);
@@ -588,7 +647,7 @@ export const MultiviewGrid: React.FC<MultiviewGridProps> = ({
       {/* Entradas Directas */}
       <div>
         <div className="text-xs font-semibold text-[#9CA3AF] mb-2">
-          Entradas Directas ({sources.length}) — Haz clic en una entrada para cargarla en Vista Previa
+          Entradas Directas ({sources.length}) — Haz clic según el modo del Ponchador o usa los botones PREV / PROG
         </div>
         {sources.length === 0 ? (
           <div className="rounded border border-dashed border-[#2A2F3B] bg-[#12141A] px-4 py-5 text-center text-xs text-[#8B93A3]">
@@ -603,7 +662,14 @@ export const MultiviewGrid: React.FC<MultiviewGridProps> = ({
                 index={idx}
                 inPreview={previewSourceIds.has(src.id)}
                 inProgram={programSourceIds.has(src.id)}
-                onSelect={() => onSendSourceToPreview(src.id)}
+                punchMode={punchMode}
+                onPunchSource={() =>
+                  punchMode === 'preview'
+                    ? onSendSourceToPreview(src.id)
+                    : onSendSourceToProgram(src.id)
+                }
+                onSendPreview={() => onSendSourceToPreview(src.id)}
+                onSendProgram={() => onSendSourceToProgram(src.id)}
               />
             ))}
           </div>

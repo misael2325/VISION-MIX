@@ -39,6 +39,65 @@ export type OutputContentMode = 'PROGRAM' | 'PREVIEW' | 'MULTIVIEW' | 'BLACK';
 
 export type MultiviewPunchMode = 'program_cut' | 'program_auto' | 'preview';
 
+export type StreamPlatformType =
+  | 'youtube'
+  | 'facebook'
+  | 'twitch'
+  | 'kick'
+  | 'tiktok'
+  | 'instagram'
+  | 'custom_rtmp'
+  | 'srt';
+
+export interface StreamDestination {
+  id: string;
+  platform: StreamPlatformType;
+  name: string;
+  enabled: boolean;
+  serverUrl: string;
+  streamKey: string;
+  useCustomBitrate?: boolean;
+  customBitrateKbps?: number;
+}
+
+export interface StreamSettingsConfig {
+  mode: 'single' | 'multiplatform';
+  encoder: 'nvenc_h264' | 'hevc_gpu' | 'x264_cpu';
+  resolution: '1280x720' | '1920x1080' | '2560x1440' | '3840x2160' | '7680x4320';
+  fps: 30 | 60;
+  bitrateKbps: number;
+  audioBitrateKbps: 128 | 192 | 256 | 320;
+  rateControl: 'CBR' | 'VBR';
+  keyframeIntervalSec: number;
+  lowLatencyMode: boolean;
+  destinations: StreamDestination[];
+}
+
+export type OverlayEffectType =
+  | 'cut'
+  | 'fade'
+  | 'slide_left'
+  | 'slide_right'
+  | 'slide_up'
+  | 'slide_down'
+  | 'zoom'
+  | 'wipe';
+
+export interface OverlayChannelEffectConfig {
+  inEffect: OverlayEffectType;
+  outEffect: OverlayEffectType;
+  inDurationMs: number;
+  outDurationMs: number;
+  autoHideSec: number; // 0 = manual
+}
+
+export type BannerStylePreset =
+  | 'glass_modern'
+  | 'broadcast_bar'
+  | 'minimal_clean'
+  | 'gradient_event'
+  | 'neon_dark';
+
 export type TextPresetKind =
   | 'title'
   | 'subtitle'
@@ -63,6 +122,20 @@ export interface TextSourceConfig {
   backgroundOpacity: number; // 0..1
   paddingX: number;
   paddingY: number;
+  // Modern customizable lower-third / banner options (with or without logo + entry/exit effects)
+  stylePreset?: BannerStylePreset;
+  accentColor?: string;
+  cornerRadius?: number;
+  showLogo?: boolean;
+  logoDataUrl?: string;
+  logoPosition?: 'left' | 'right';
+  logoShape?: 'rounded' | 'circle' | 'square';
+  badgeText?: string;
+  inEffect?: OverlayEffectType;
+  outEffect?: OverlayEffectType;
+  inDurationMs?: number;
+  outDurationMs?: number;
+  autoHideSec?: number;
 }
 
 export interface ClockSourceConfig {
@@ -242,6 +315,8 @@ export interface StudioProject {
   masterVolume: number;
   masterMuted: boolean;
   shortcuts: ShortcutBinding[];
+  streamConfig?: StreamSettingsConfig;
+  overlayEffects?: Record<'1' | '2' | '3' | '4', OverlayChannelEffectConfig>;
 }
 
 export interface ChannelMeterLevels {

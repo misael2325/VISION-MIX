@@ -5,6 +5,7 @@ import {
   MultiviewPunchMode,
   OutputContentMode,
   OutputScreenInfo,
+  OverlayEffectType,
   Scene,
   SceneCategory,
   SceneLayer,
@@ -13,7 +14,11 @@ import {
   StudioProject,
   TransitionType,
 } from './types/studio';
-import { createDefaultProject } from './engine/defaultProject';
+import {
+  createDefaultOverlayEffects,
+  createDefaultProject,
+  createDefaultStreamConfig,
+} from './engine/defaultProject';
 import {
   exportProjectToJsonFile,
   loadProjectAutosave,
@@ -23,7 +28,11 @@ import {
 } from './engine/mediaStorage';
 import { audioEngine } from './engine/audioEngine';
 import { mediaRegistry } from './engine/mediaRegistry';
-import { compositeTransition, renderSceneToCanvas } from './engine/compositor';
+import {
+  AnimatedOverlayEntry,
+  compositeTransition,
+  renderSceneToCanvas,
+} from './engine/compositor';
 import {
   detectScreens,
   OUTPUT_CHANNEL_NAME,
@@ -32,6 +41,7 @@ import {
   subscribeScreenChanges,
 } from './engine/screenManager';
 import { startBackgroundFrameClock } from './engine/frameClock';
+import { getMonitorCanvasSize } from './engine/resolutions';
 
 import { TopToolbar } from './components/TopToolbar';
 import { PreviewMonitor, ProgramMonitor } from './components/MonitorPanel';
@@ -48,6 +58,9 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { DesktopGuideModal } from './components/DesktopGuideModal';
 import { QuickTimerModal } from './components/QuickTimerModal';
 import { HardwareResourcesModal } from './components/HardwareResourcesModal';
+import { StreamConfigModal } from './components/StreamConfigModal';
+import { BannerOverlayModal } from './components/BannerOverlayModal';
+import { OverlayEffectsModal } from './components/OverlayEffectsModal';
 
 export default function App() {
   const isStandaloneOutput = useMemo(() => {
@@ -84,6 +97,11 @@ const StudioWorkspace: React.FC = () => {
   const [addSourceInitialType, setAddSourceInitialType] = useState<SourceType | undefined>(undefined);
   const [quickTimerOpen, setQuickTimerOpen] = useState(false);
   const [hardwareModalOpen, setHardwareModalOpen] = useState(false);
+  const [streamModalOpen, setStreamModalOpen] = useState(false);
+  const [bannerModalOpen, setBannerModalOpen] = useState(false);
+  const [editingBannerSourceId, setEditingBannerSourceId] = useState<string | null>(null);
+  const [overlayEffectsModalOpen, setOverlayEffectsModalOpen] = useState(false);
+  const [showScenesDrawer, setShowScenesDrawer] = useState(false);
   const [settingsSourceId, setSettingsSourceId] = useState<string | null>(null);
   const [screenModalOpen, setScreenModalOpen] = useState(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
@@ -110,7 +128,8 @@ const StudioWorkspace: React.FC = () => {
   // Refs for 60fps canvas rendering without stale closures
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const programCanvasRef = useRef<HTMLCanvasElement>(null);
-  const fullscreenCanvasRef = useRef<HTMLCanvasElement>(null);
+  const masterPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const masterProgramRef = useRef<HTMLCanvasElement | null>(null);
 
   const offscreenFromRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenToRef = useRef<HTMLCanvasElement | null>(null);
@@ -119,6 +138,21 @@ const StudioWorkspace: React.FC = () => {
   const outputChannelRef = useRef<BroadcastChannel | null>(null);
   const lastProjectorSeenAtRef = useRef<number>(0);
   const forceFrameSyncRef = useRef<boolean>(false);
+  const overlayAnimMapRef = useRef<
+    Map<
+      string,
+      {
+        phase: 'in' | 'out';
+        startTime: number;
+        activatedAt: number;
+        inEffect: OverlayEffectType;
+        outEffect: OverlayEffectType;
+        inDurationMs: number;
+        outDurationMs: number;
+        autoHideSec: number;
+      }
+    >
+  >(new Map());
 
   const transitionRef = useRef<{
     active: boolean;
@@ -409,6 +443,7 @@ const StudioWorkspace: React.FC = () => {
 
       transitionRef.current = null;
       tBarTransitionRef.current = null;
+      forceFrameSyncRef.current = true;
       setIsTransitioning(false);
       setTransitionProgress(0);
       setTBarValue(0);
@@ -434,6 +469,7 @@ const StudioWorkspace: React.FC = () => {
         return;
       }
       if (type === 'FTB') {
+        forceFrameSyncRef.current = true;
         setProject((prev) => ({ ...prev, fadeToBlackActive: !prev.fadeToBlackActive }));
         return;
       }
@@ -443,6 +479,7 @@ const StudioWorkspace: React.FC = () => {
       if (!incomingId || incomingId === outgoingId) return;
 
       applyProgramPlaybackHooks(outgoingId, incomingId);
+      forceFrameSyncRef.current = true;
 
       transitionRef.current = {
         active: true,
@@ -469,6 +506,7 @@ const StudioWorkspace: React.FC = () => {
       if (mode === 'program_auto') {
         const curr = projectRef.current;
         if (curr.programSceneId === sceneId && curr.fadeToBlackActive) {
+          forceFrameSyncRef.current = true;
           setProject((prev) => ({ ...prev, fadeToBlackActive: false }));
           return;
         }
@@ -526,6 +564,7 @@ const StudioWorkspace: React.FC = () => {
         tBarTransitionRef.current.value = value;
       }
       setTBarValue(value);
+      forceFrameSyncRef.current = true;
 
       if (value >= 0.99) {
         const { fromSceneId, toSceneId } = tBarTransitionRef.current;
@@ -645,6 +684,12 @@ const StudioWorkspace: React.FC = () => {
 
   // Bucle principal del compositor (RAF en primer plano + Web Worker sin suspensión en segundo plano)
   useEffect(() => {
+    if (!masterPreviewRef.current) {
+      masterPreviewRef.current = document.createElement('canvas');
+    }
+    if (!masterProgramRef.current) {
+      masterProgramRef.current = document.createElement('canvas');
+    }
     if (!offscreenFromRef.current) {
       offscreenFromRef.current = document.createElement('canvas');
     }
@@ -667,134 +712,248 @@ const StudioWorkspace: React.FC = () => {
 
       const curr = projectRef.current;
       const srcMap = new Map(curr.sources.map((s) => [s.id, s]));
+      const maxEdge =
+        curr.performanceMode === 'low_ram'
+          ? 960
+          : curr.performanceMode === 'balanced'
+          ? 1440
+          : 1920;
+      const masterSize = getMonitorCanvasSize(
+        curr.resolution.width,
+        curr.resolution.height,
+        maxEdge
+      );
 
-      // 1. Render Preview Canvas
+      const masterPvw = masterPreviewRef.current!;
+      const masterPgm = masterProgramRef.current!;
+      if (masterPvw.width !== masterSize.width || masterPvw.height !== masterSize.height) {
+        masterPvw.width = masterSize.width;
+        masterPvw.height = masterSize.height;
+      }
+      if (masterPgm.width !== masterSize.width || masterPgm.height !== masterSize.height) {
+        masterPgm.width = masterSize.width;
+        masterPgm.height = masterSize.height;
+      }
+
+      // 1. Siempre renderizar Vista Previa maestra (activa tanto en Estudio como en Multivista)
+      const masterPvwCtx = masterPvw.getContext('2d', {
+        alpha: false,
+        desynchronized: curr.performanceMode === 'gpu_max',
+      });
+      const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
+      if (masterPvwCtx) {
+        renderSceneToCanvas(
+          masterPvwCtx,
+          masterPvw.width,
+          masterPvw.height,
+          pvwScene,
+          srcMap,
+          [],
+          [],
+          selectedLayerRef.current
+        );
+      }
+
       const pvwCanvas = previewCanvasRef.current;
       if (pvwCanvas) {
         const pvwCtx = pvwCanvas.getContext('2d');
-        const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
-        if (pvwCtx) {
-          renderSceneToCanvas(
-            pvwCtx,
-            pvwCanvas.width,
-            pvwCanvas.height,
-            pvwScene,
-            srcMap,
-            [],
-            [],
-            selectedLayerRef.current
-          );
+        pvwCtx?.drawImage(masterPvw, 0, 0, pvwCanvas.width, pvwCanvas.height);
+      }
+
+      // 2. Calcular animaciones de entrada/salida activas para Overlays 1-4
+      const animatedOverlays: AnimatedOverlayEntry[] = [];
+      const activeOvSet = new Set(curr.activeOverlayIds);
+      const animMap = overlayAnimMapRef.current;
+      let hasActiveOvAnim = false;
+      const autoExpiredIds: string[] = [];
+
+      for (const ov of curr.overlays) {
+        if (!ov.visible) continue;
+        const isActive = activeOvSet.has(ov.id);
+        const anim = animMap.get(ov.id);
+
+        if (isActive) {
+          if (anim && anim.phase === 'in') {
+            const elapsed = now - anim.startTime;
+            const dur = Math.max(1, anim.inDurationMs);
+            const progress = Math.min(1, elapsed / dur);
+            animatedOverlays.push({
+              layer: ov,
+              effect: anim.inEffect,
+              phase: progress >= 1 ? 'active' : 'in',
+              progress,
+            });
+            if (progress < 1) {
+              hasActiveOvAnim = true;
+            } else if (
+              anim.autoHideSec > 0 &&
+              now - anim.activatedAt >= anim.autoHideSec * 1000
+            ) {
+              autoExpiredIds.push(ov.id);
+              animMap.set(ov.id, { ...anim, phase: 'out', startTime: now });
+              hasActiveOvAnim = true;
+            }
+          } else {
+            animatedOverlays.push({
+              layer: ov,
+              effect: 'cut',
+              phase: 'active',
+              progress: 1,
+            });
+          }
+        } else if (anim && anim.phase === 'out') {
+          const elapsed = now - anim.startTime;
+          const dur = Math.max(1, anim.outDurationMs);
+          const progress = Math.min(1, elapsed / dur);
+          if (progress < 1 && anim.outEffect !== 'cut') {
+            animatedOverlays.push({
+              layer: ov,
+              effect: anim.outEffect,
+              phase: 'out',
+              progress,
+            });
+            hasActiveOvAnim = true;
+          } else {
+            animMap.delete(ov.id);
+            forceFrameSyncRef.current = true;
+          }
         }
       }
 
-      // 2. Render Program Canvas (handling active transitions, T-Bar, or FTB)
+      if (autoExpiredIds.length > 0) {
+        forceFrameSyncRef.current = true;
+        setProject((prev) => ({
+          ...prev,
+          activeOverlayIds: prev.activeOverlayIds.filter(
+            (id) => !autoExpiredIds.includes(id)
+          ),
+        }));
+      }
+      if (hasActiveOvAnim) {
+        forceFrameSyncRef.current = true;
+      }
+
+      // 3. Siempre renderizar Programa maestro (incluyendo transiciones, T-Bar, Overlays animados y FTB)
+      const masterPgmCtx = masterPgm.getContext('2d', {
+        alpha: false,
+        desynchronized: curr.performanceMode === 'gpu_max',
+      });
+      if (masterPgmCtx) {
+        if (
+          offscreenFromRef.current!.width !== masterPgm.width ||
+          offscreenFromRef.current!.height !== masterPgm.height
+        ) {
+          offscreenFromRef.current!.width = masterPgm.width;
+          offscreenFromRef.current!.height = masterPgm.height;
+          offscreenToRef.current!.width = masterPgm.width;
+          offscreenToRef.current!.height = masterPgm.height;
+        }
+
+        const activeAuto = transitionRef.current;
+        const activeTBar = tBarTransitionRef.current;
+
+        if (activeAuto && activeAuto.active) {
+          const elapsed = now - activeAuto.startTime;
+          const progress = Math.min(1, elapsed / activeAuto.durationMs);
+          setTransitionProgress(progress);
+
+          const fromScene = curr.scenes.find((s) => s.id === activeAuto.fromSceneId);
+          const toScene = curr.scenes.find((s) => s.id === activeAuto.toSceneId);
+
+          const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+          const toCtx = offscreenToRef.current!.getContext('2d')!;
+
+          renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
+          renderSceneToCanvas(
+            toCtx,
+            masterPgm.width,
+            masterPgm.height,
+            toScene,
+            srcMap,
+            curr.overlays,
+            curr.activeOverlayIds,
+            null,
+            animatedOverlays
+          );
+
+          compositeTransition(
+            masterPgmCtx,
+            masterPgm.width,
+            masterPgm.height,
+            offscreenFromRef.current!,
+            offscreenToRef.current!,
+            activeAuto.type,
+            progress
+          );
+
+          if (progress >= 1) {
+            const completedFrom = activeAuto.fromSceneId;
+            const completedTo = activeAuto.toSceneId;
+            transitionRef.current = null;
+            forceFrameSyncRef.current = true;
+            setIsTransitioning(false);
+            setTransitionProgress(0);
+            setProject((prev) => ({
+              ...prev,
+              programSceneId: completedTo,
+              previewSceneId: completedFrom,
+              fadeToBlackActive: false,
+            }));
+          }
+        } else if (activeTBar && activeTBar.value > 0) {
+          const fromScene = curr.scenes.find((s) => s.id === activeTBar.fromSceneId);
+          const toScene = curr.scenes.find((s) => s.id === activeTBar.toSceneId);
+          const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+          const toCtx = offscreenToRef.current!.getContext('2d')!;
+          renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
+          renderSceneToCanvas(
+            toCtx,
+            masterPgm.width,
+            masterPgm.height,
+            toScene,
+            srcMap,
+            curr.overlays,
+            curr.activeOverlayIds,
+            null,
+            animatedOverlays
+          );
+          compositeTransition(
+            masterPgmCtx,
+            masterPgm.width,
+            masterPgm.height,
+            offscreenFromRef.current!,
+            offscreenToRef.current!,
+            curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType,
+            activeTBar.value
+          );
+        } else {
+          const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
+          renderSceneToCanvas(
+            masterPgmCtx,
+            masterPgm.width,
+            masterPgm.height,
+            pgmScene,
+            srcMap,
+            curr.overlays,
+            curr.activeOverlayIds,
+            null,
+            animatedOverlays
+          );
+          if (curr.fadeToBlackActive) {
+            masterPgmCtx.fillStyle = '#000000';
+            masterPgmCtx.fillRect(0, 0, masterPgm.width, masterPgm.height);
+          }
+        }
+      }
+
       const pgmCanvas = programCanvasRef.current;
       if (pgmCanvas) {
         const pgmCtx = pgmCanvas.getContext('2d');
-        if (pgmCtx) {
-          if (
-            offscreenFromRef.current!.width !== pgmCanvas.width ||
-            offscreenFromRef.current!.height !== pgmCanvas.height
-          ) {
-            offscreenFromRef.current!.width = pgmCanvas.width;
-            offscreenFromRef.current!.height = pgmCanvas.height;
-            offscreenToRef.current!.width = pgmCanvas.width;
-            offscreenToRef.current!.height = pgmCanvas.height;
-          }
-
-          const activeAuto = transitionRef.current;
-          const activeTBar = tBarTransitionRef.current;
-
-          if (activeAuto && activeAuto.active) {
-            const elapsed = now - activeAuto.startTime;
-            const progress = Math.min(1, elapsed / activeAuto.durationMs);
-            setTransitionProgress(progress);
-
-            const fromScene = curr.scenes.find((s) => s.id === activeAuto.fromSceneId);
-            const toScene = curr.scenes.find((s) => s.id === activeAuto.toSceneId);
-
-            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
-            const toCtx = offscreenToRef.current!.getContext('2d')!;
-
-            renderSceneToCanvas(fromCtx, pgmCanvas.width, pgmCanvas.height, fromScene, srcMap);
-            renderSceneToCanvas(
-              toCtx,
-              pgmCanvas.width,
-              pgmCanvas.height,
-              toScene,
-              srcMap,
-              curr.overlays,
-              curr.activeOverlayIds
-            );
-
-            compositeTransition(
-              pgmCtx,
-              pgmCanvas.width,
-              pgmCanvas.height,
-              offscreenFromRef.current!,
-              offscreenToRef.current!,
-              activeAuto.type,
-              progress
-            );
-
-            if (progress >= 1) {
-              const completedFrom = activeAuto.fromSceneId;
-              const completedTo = activeAuto.toSceneId;
-              transitionRef.current = null;
-              setIsTransitioning(false);
-              setTransitionProgress(0);
-              setProject((prev) => ({
-                ...prev,
-                programSceneId: completedTo,
-                previewSceneId: completedFrom,
-                fadeToBlackActive: false,
-              }));
-            }
-          } else if (activeTBar && activeTBar.value > 0) {
-            const fromScene = curr.scenes.find((s) => s.id === activeTBar.fromSceneId);
-            const toScene = curr.scenes.find((s) => s.id === activeTBar.toSceneId);
-            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
-            const toCtx = offscreenToRef.current!.getContext('2d')!;
-            renderSceneToCanvas(fromCtx, pgmCanvas.width, pgmCanvas.height, fromScene, srcMap);
-            renderSceneToCanvas(
-              toCtx,
-              pgmCanvas.width,
-              pgmCanvas.height,
-              toScene,
-              srcMap,
-              curr.overlays,
-              curr.activeOverlayIds
-            );
-            compositeTransition(
-              pgmCtx,
-              pgmCanvas.width,
-              pgmCanvas.height,
-              offscreenFromRef.current!,
-              offscreenToRef.current!,
-              curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType,
-              activeTBar.value
-            );
-          } else {
-            const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
-            renderSceneToCanvas(
-              pgmCtx,
-              pgmCanvas.width,
-              pgmCanvas.height,
-              pgmScene,
-              srcMap,
-              curr.overlays,
-              curr.activeOverlayIds
-            );
-            if (curr.fadeToBlackActive) {
-              pgmCtx.fillStyle = '#000000';
-              pgmCtx.fillRect(0, 0, pgmCanvas.width, pgmCanvas.height);
-            }
-          }
-        }
+        pgmCtx?.drawImage(masterPgm, 0, 0, pgmCanvas.width, pgmCanvas.height);
       }
 
-      // 3. Render & Stream Full-Resolution Output (up to 8K UHD/DCI & Custom)
-      if (outputActiveRef.current && pgmCanvas) {
+      // 3. Render & Stream Full-Resolution Output (up to 8K UHD/DCI & Custom) in BOTH Estudio & Multivista
+      if (outputActiveRef.current) {
         const mode: OutputContentMode = curr.fadeToBlackActive
           ? 'BLACK'
           : curr.outputContentMode;
@@ -821,20 +980,19 @@ const StudioWorkspace: React.FC = () => {
             outCtx.fillStyle = '#000000';
             outCtx.fillRect(0, 0, outRes.width, outRes.height);
           } else if (mode === 'PREVIEW') {
-            const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
             renderSceneToCanvas(outCtx, outRes.width, outRes.height, pvwScene, srcMap);
-          } else if (mode === 'MULTIVIEW' && pvwCanvas) {
+          } else if (mode === 'MULTIVIEW') {
             outCtx.fillStyle = '#0B0D12';
             outCtx.fillRect(0, 0, outRes.width, outRes.height);
             const pad = Math.round(outRes.width * 0.012);
             const topW = Math.round((outRes.width - pad * 3) / 2);
             const topH = Math.round(topW * (curr.resolution.height / curr.resolution.width));
-            outCtx.drawImage(pvwCanvas, pad, pad, topW, topH);
+            outCtx.drawImage(masterPvw, pad, pad, topW, topH);
             outCtx.strokeStyle = '#EA580C';
             outCtx.lineWidth = Math.max(3, Math.round(outRes.width * 0.003));
             outCtx.strokeRect(pad, pad, topW, topH);
 
-            outCtx.drawImage(pgmCanvas, pad * 2 + topW, pad, topW, topH);
+            outCtx.drawImage(masterPgm, pad * 2 + topW, pad, topW, topH);
             outCtx.strokeStyle = '#16A34A';
             outCtx.strokeRect(pad * 2 + topW, pad, topW, topH);
 
@@ -858,10 +1016,8 @@ const StudioWorkspace: React.FC = () => {
               outCtx.restore();
             });
           } else if ((activeAuto && activeAuto.active) || (activeTBar && activeTBar.value > 0)) {
-            // During active transitions scale seamlessly from Program canvas
-            outCtx.drawImage(pgmCanvas, 0, 0, outRes.width, outRes.height);
+            outCtx.drawImage(masterPgm, 0, 0, outRes.width, outRes.height);
           } else {
-            // Native crisp full-resolution render (4K, 5K, 6K, 8K, or custom!)
             const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
             renderSceneToCanvas(
               outCtx,
@@ -870,24 +1026,11 @@ const StudioWorkspace: React.FC = () => {
               pgmScene,
               srcMap,
               curr.overlays,
-              curr.activeOverlayIds
+              curr.activeOverlayIds,
+              null,
+              animatedOverlays
             );
           }
-        }
-
-        if (fullscreenCanvasRef.current) {
-          if (
-            fullscreenCanvasRef.current.width !== outRes.width ||
-            fullscreenCanvasRef.current.height !== outRes.height
-          ) {
-            fullscreenCanvasRef.current.width = outRes.width;
-            fullscreenCanvasRef.current.height = outRes.height;
-          }
-          const fsCtx = fullscreenCanvasRef.current.getContext('2d', {
-            alpha: false,
-            desynchronized: curr.performanceMode === 'gpu_max',
-          });
-          fsCtx?.drawImage(outCanvas, 0, 0, outRes.width, outRes.height);
         }
 
         // Envío estable en tiempo real por BroadcastChannel (con respaldo si createImageBitmap falla)
@@ -1278,7 +1421,8 @@ const StudioWorkspace: React.FC = () => {
   const handleSendSourceToProgram = (sourceId: string) => {
     const src = sourcesMap.get(sourceId);
     if (!src) return;
-    const existingScene = project.scenes.find(
+    const curr = projectRef.current;
+    const existingScene = curr.scenes.find(
       (sc) => sc.layers.length === 1 && sc.layers[0].sourceId === sourceId
     );
     if (existingScene) {
@@ -1307,16 +1451,213 @@ const StudioWorkspace: React.FC = () => {
         },
       ],
     };
+    forceFrameSyncRef.current = true;
+    applyProgramPlaybackHooks(curr.programSceneId, newScene.id);
     setProject((prev) => ({
       ...prev,
       scenes: [...prev.scenes, newScene],
-    }));
-    applyProgramPlaybackHooks(project.programSceneId, newScene.id);
-    setProject((prev) => ({
-      ...prev,
       programSceneId: newScene.id,
       fadeToBlackActive: false,
     }));
+  };
+
+  const getResolvedOverlayEffects = useCallback(
+    (proj: StudioProject, ovId: string, overrideSrc?: MediaSource) => {
+      const ov = proj.overlays.find((o) => o.id === ovId);
+      const src =
+        overrideSrc || (ov ? proj.sources.find((s) => s.id === ov.sourceId) : undefined);
+      const slotKey = ovId.startsWith('ov_slot_')
+        ? (ovId.slice(-1) as '1' | '2' | '3' | '4')
+        : '1';
+      const chCfg = (proj.overlayEffects || createDefaultOverlayEffects())[slotKey];
+      return {
+        inEffect: src?.textConfig?.inEffect ?? chCfg.inEffect,
+        outEffect: src?.textConfig?.outEffect ?? chCfg.outEffect,
+        inDurationMs: src?.textConfig?.inDurationMs ?? chCfg.inDurationMs,
+        outDurationMs: src?.textConfig?.outDurationMs ?? chCfg.outDurationMs,
+        autoHideSec: src?.textConfig?.autoHideSec ?? chCfg.autoHideSec,
+      };
+    },
+    []
+  );
+
+  const triggerOverlayToggle = useCallback(
+    (ovId: string, forceActive?: boolean) => {
+      const curr = projectRef.current;
+      const isCurrentlyActive = curr.activeOverlayIds.includes(ovId);
+      const nextActive = forceActive !== undefined ? forceActive : !isCurrentlyActive;
+      const eff = getResolvedOverlayEffects(curr, ovId);
+      const now = performance.now();
+
+      overlayAnimMapRef.current.set(ovId, {
+        phase: nextActive ? 'in' : 'out',
+        startTime: now,
+        activatedAt: now,
+        ...eff,
+      });
+      forceFrameSyncRef.current = true;
+
+      setProject((prev) => ({
+        ...prev,
+        activeOverlayIds: nextActive
+          ? prev.activeOverlayIds.includes(ovId)
+            ? prev.activeOverlayIds
+            : [...prev.activeOverlayIds, ovId]
+          : prev.activeOverlayIds.filter((id) => id !== ovId),
+      }));
+    },
+    [getResolvedOverlayEffects]
+  );
+
+  const handleToggleSourceOverlaySlot = (sourceId: string, slot: 1 | 2 | 3 | 4) => {
+    const src = sourcesMap.get(sourceId);
+    if (!src) return;
+    const slotId = `ov_slot_${slot}`;
+    const curr = projectRef.current;
+    const existing = curr.overlays.find((o) => o.id === slotId);
+
+    if (existing && existing.sourceId === sourceId) {
+      triggerOverlayToggle(slotId);
+      return;
+    }
+
+    const eff = getResolvedOverlayEffects(curr, slotId, src);
+    const now = performance.now();
+    overlayAnimMapRef.current.set(slotId, {
+      phase: 'in',
+      startTime: now,
+      activatedAt: now,
+      ...eff,
+    });
+    forceFrameSyncRef.current = true;
+
+    setProject((prev) => {
+      const isBanner = Boolean(src.type === 'text' && src.textConfig?.stylePreset);
+      const isLower =
+        src.type === 'text' &&
+        (src.textConfig?.kind === 'lower_third' ||
+          src.textConfig?.kind === 'preacher' ||
+          src.textConfig?.kind === 'song');
+      const isClock = src.type === 'clock';
+
+      const rect = isBanner
+        ? { x: 0.04, y: 0.74, width: 0.6, height: 0.18 }
+        : isLower
+        ? { x: 0.05, y: 0.74, width: 0.9, height: 0.2 }
+        : isClock
+        ? { x: 0.68, y: 0.04, width: 0.28, height: 0.2 }
+        : src.type === 'text'
+        ? { x: 0.1, y: 0.12, width: 0.8, height: 0.45 }
+        : slot === 1
+        ? { x: 0, y: 0, width: 1, height: 1 }
+        : {
+            x: 0.68,
+            y: slot === 2 ? 0.05 : slot === 3 ? 0.36 : 0.67,
+            width: 0.28,
+            height: 0.28,
+          };
+
+      const nextOverlay: SceneLayer = {
+        id: slotId,
+        sourceId: src.id,
+        name: src.name,
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        rotation: 0,
+        opacity: 1,
+        crop: { top: 0, right: 0, bottom: 0, left: 0 },
+        visible: true,
+        locked: false,
+        zIndex: 100 + slot,
+      };
+
+      const filteredOverlays = prev.overlays.filter((o) => o.id !== slotId);
+      const nextActiveIds = prev.activeOverlayIds.includes(slotId)
+        ? prev.activeOverlayIds
+        : [...prev.activeOverlayIds, slotId];
+
+      return {
+        ...prev,
+        overlays: [...filteredOverlays, nextOverlay],
+        activeOverlayIds: nextActiveIds,
+      };
+    });
+  };
+
+  const handleSaveBanner = (
+    source: MediaSource,
+    targetSlot: 'overlay_1' | 'overlay_2' | 'overlay_3' | 'overlay_4' | 'input_only',
+    placement: { x: number; y: number; width: number; height: number }
+  ) => {
+    const slotMap = {
+      overlay_1: 1,
+      overlay_2: 2,
+      overlay_3: 3,
+      overlay_4: 4,
+    } as const;
+
+    setProject((prev) => {
+      const exists = prev.sources.some((s) => s.id === source.id);
+      const nextSources = exists
+        ? prev.sources.map((s) => (s.id === source.id ? source : s))
+        : [...prev.sources, source];
+
+      let nextOverlays = prev.overlays.map((ov) =>
+        ov.sourceId === source.id ? { ...ov, name: source.name, ...placement } : ov
+      );
+      const nextActiveIds = [...prev.activeOverlayIds];
+
+      if (targetSlot !== 'input_only') {
+        const slotNum = slotMap[targetSlot];
+        const slotId = `ov_slot_${slotNum}`;
+        const newOv: SceneLayer = {
+          id: slotId,
+          sourceId: source.id,
+          name: source.name,
+          x: placement.x,
+          y: placement.y,
+          width: placement.width,
+          height: placement.height,
+          rotation: 0,
+          opacity: 1,
+          crop: { top: 0, right: 0, bottom: 0, left: 0 },
+          visible: true,
+          locked: false,
+          zIndex: 100 + slotNum,
+        };
+        nextOverlays = [...nextOverlays.filter((o) => o.id !== slotId), newOv];
+        if (!nextActiveIds.includes(slotId)) {
+          nextActiveIds.push(slotId);
+        }
+
+        const chCfg = (prev.overlayEffects || createDefaultOverlayEffects())[
+          String(slotNum) as '1' | '2' | '3' | '4'
+        ];
+        const now = performance.now();
+        overlayAnimMapRef.current.set(slotId, {
+          phase: 'in',
+          startTime: now,
+          activatedAt: now,
+          inEffect: source.textConfig?.inEffect ?? chCfg.inEffect,
+          outEffect: source.textConfig?.outEffect ?? chCfg.outEffect,
+          inDurationMs: source.textConfig?.inDurationMs ?? chCfg.inDurationMs,
+          outDurationMs: source.textConfig?.outDurationMs ?? chCfg.outDurationMs,
+          autoHideSec: source.textConfig?.autoHideSec ?? chCfg.autoHideSec,
+        });
+        forceFrameSyncRef.current = true;
+      }
+
+      return {
+        ...prev,
+        sources: nextSources,
+        overlays: nextOverlays,
+        activeOverlayIds: nextActiveIds,
+      };
+    });
+
+    setSelectedSourceId(source.id);
   };
 
   const handleAddSource = (source: MediaSource, addToPreview: boolean) => {
@@ -1462,6 +1803,10 @@ const StudioWorkspace: React.FC = () => {
         onOpenShortcutsModal={() => setShortcutsModalOpen(true)}
         onOpenGuideModal={() => setGuideModalOpen(true)}
         onOpenHardwareModal={() => setHardwareModalOpen(true)}
+        onOpenStreamModal={() => setStreamModalOpen(true)}
+        streamDestinationsCount={
+          project.streamConfig?.destinations.filter((d) => d.enabled).length || 0
+        }
         selectedScreen={selectedScreen}
         screensCount={screens.length}
         outputContentMode={project.outputContentMode}
@@ -1527,8 +1872,8 @@ const StudioWorkspace: React.FC = () => {
       {/* Main Content Area */}
       {viewMode === 'multiview' ? (
         <MultiviewGrid
-          previewCanvasRef={previewCanvasRef}
-          programCanvasRef={programCanvasRef}
+          previewCanvasRef={masterPreviewRef}
+          programCanvasRef={masterProgramRef}
           scenes={project.scenes}
           sources={project.sources}
           overlays={project.overlays}
@@ -1550,124 +1895,219 @@ const StudioWorkspace: React.FC = () => {
           onAutoAssignHotkeys={handleAutoAssignHotkeys}
           onTakeCut={() => executeCut()}
           onAutoTransition={() => executeAutoTransition()}
-          onToggleFadeToBlack={() =>
+          onToggleFadeToBlack={() => {
+            forceFrameSyncRef.current = true;
             setProject((prev) => ({
               ...prev,
               fadeToBlackActive: !prev.fadeToBlackActive,
-            }))
-          }
+            }));
+          }}
           onCreateSceneQuick={() =>
             handleCreateScene(`Escena ${project.scenes.length + 1}`, 'General')
           }
           onSendSourceToPreview={handleSendSourceToPreview}
+          onSendSourceToProgram={handleSendSourceToProgram}
         />
       ) : (
-        <div className="flex-1 flex flex-col min-h-0">
-          {/* Upper Studio Row: Scene Manager | Preview | Transitions | Program | Audio Mixer */}
-          <div className="flex-1 flex min-h-0 overflow-hidden">
-            <SceneManagerPanel
-              scenes={project.scenes}
-              sources={project.sources}
-              previewSceneId={project.previewSceneId}
-              programSceneId={project.programSceneId}
-              selectedLayerId={selectedLayerId}
-              onSelectPreviewScene={(sceneId) => {
-                setProject((prev) => ({ ...prev, previewSceneId: sceneId }));
-                setSelectedLayerId(null);
-              }}
-              onSendSceneDirectProgram={(sceneId) => executeCut(sceneId)}
-              onCreateScene={handleCreateScene}
-              onDuplicateScene={handleDuplicateScene}
-              onRenameScene={(sceneId, name) =>
-                setProject((prev) => ({
-                  ...prev,
-                  scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, name } : s)),
-                }))
+        <div className="flex-1 flex flex-col min-h-0 bg-[#0E1015]">
+          {/* Mitad Superior estilo vMix / OBS Modo Estudio: Vista Previa | T-Bar | Programa */}
+          <main className="flex-1 min-h-[240px] p-1.5 flex items-stretch gap-1.5 overflow-hidden">
+            <div className="flex-1 min-w-0">
+              <PreviewMonitor
+                canvasRef={previewCanvasRef}
+                scene={previewScene}
+                selectedLayerId={selectedLayerId}
+                onSelectLayer={setSelectedLayerId}
+                onUpdateLayerTransform={(layerId, patch) => {
+                  if (previewScene) handleUpdateLayer(previewScene.id, layerId, patch);
+                }}
+                resolution={project.resolution}
+                performanceMode={project.performanceMode}
+              />
+            </div>
+
+            <TransitionCenter
+              selectedTransition={project.transitionType}
+              onSelectTransition={(transitionType) =>
+                setProject((prev) => ({ ...prev, transitionType }))
               }
-              onDeleteScene={handleDeleteScene}
-              onMoveScene={handleMoveScene}
-              onSelectLayer={setSelectedLayerId}
-              onAddSourceToScene={handleAddSourceToScene}
-              onUpdateLayer={handleUpdateLayer}
-              onDeleteLayer={(sceneId, layerId) => {
+              durationMs={project.transitionDurationMs}
+              onChangeDurationMs={(transitionDurationMs) =>
+                setProject((prev) => ({ ...prev, transitionDurationMs }))
+              }
+              fadeToBlackActive={project.fadeToBlackActive}
+              onToggleFadeToBlack={() => {
+                forceFrameSyncRef.current = true;
                 setProject((prev) => ({
                   ...prev,
-                  scenes: prev.scenes.map((sc) =>
-                    sc.id === sceneId
-                      ? { ...sc, layers: sc.layers.filter((l) => l.id !== layerId) }
-                      : sc
-                  ),
+                  fadeToBlackActive: !prev.fadeToBlackActive,
                 }));
-                if (selectedLayerId === layerId) setSelectedLayerId(null);
               }}
-              onMoveLayerOrder={handleMoveLayerOrder}
+              onTakeCut={() => executeCut()}
+              onAutoTransition={() => executeAutoTransition()}
+              tBarValue={tBarValue}
+              onChangeTBar={handleTBarChange}
+              transitionProgress={transitionProgress}
+              isTransitioning={isTransitioning}
+              onOpenOverlayEffects={() => setOverlayEffectsModalOpen(true)}
+              onOpenBannerModal={() => {
+                setEditingBannerSourceId(null);
+                setBannerModalOpen(true);
+              }}
             />
 
-            {/* Center Monitors & Transition Rack */}
-            <main className="flex-1 min-w-0 p-2 flex items-stretch gap-2 bg-[#111317]">
-              <div className="flex-1 min-w-0">
-                <PreviewMonitor
-                  canvasRef={previewCanvasRef}
-                  scene={previewScene}
-                  selectedLayerId={selectedLayerId}
-                  onSelectLayer={setSelectedLayerId}
-                  onUpdateLayerTransform={(layerId, patch) => {
-                    if (previewScene) handleUpdateLayer(previewScene.id, layerId, patch);
-                  }}
-                  resolution={project.resolution}
-                  performanceMode={project.performanceMode}
-                />
-              </div>
-
-              <TransitionCenter
-                selectedTransition={project.transitionType}
-                onSelectTransition={(transitionType) =>
-                  setProject((prev) => ({ ...prev, transitionType }))
-                }
-                durationMs={project.transitionDurationMs}
-                onChangeDurationMs={(transitionDurationMs) =>
-                  setProject((prev) => ({ ...prev, transitionDurationMs }))
-                }
+            <div className="flex-1 min-w-0">
+              <ProgramMonitor
+                canvasRef={programCanvasRef}
+                scene={programScene}
                 fadeToBlackActive={project.fadeToBlackActive}
-                onToggleFadeToBlack={() =>
+                outputActive={outputActive}
+                overlays={project.overlays}
+                activeOverlayIds={project.activeOverlayIds}
+                onToggleOverlay={(ovId) => triggerOverlayToggle(ovId)}
+                onOpenOverlayEffects={() => setOverlayEffectsModalOpen(true)}
+                resolution={project.resolution}
+                outputResolutionLabel={`${resolvedOutputSize.width}×${resolvedOutputSize.height}`}
+                performanceMode={project.performanceMode}
+              />
+            </div>
+          </main>
+
+          {/* Mitad Inferior estilo vMix: Entradas ancho completo + Mezclador de Audio (Escenas opcional) */}
+          <div className="h-[300px] lg:h-[322px] shrink-0 border-t border-[#2A2F3A] flex min-h-0 overflow-hidden">
+            {showScenesDrawer && (
+              <SceneManagerPanel
+                scenes={project.scenes}
+                sources={project.sources}
+                previewSceneId={project.previewSceneId}
+                programSceneId={project.programSceneId}
+                selectedLayerId={selectedLayerId}
+                onSelectPreviewScene={(sceneId) => {
+                  setProject((prev) => ({ ...prev, previewSceneId: sceneId }));
+                  setSelectedLayerId(null);
+                }}
+                onSendSceneDirectProgram={(sceneId) => executeCut(sceneId)}
+                onCreateScene={handleCreateScene}
+                onDuplicateScene={handleDuplicateScene}
+                onRenameScene={(sceneId, name) =>
                   setProject((prev) => ({
                     ...prev,
-                    fadeToBlackActive: !prev.fadeToBlackActive,
+                    scenes: prev.scenes.map((s) => (s.id === sceneId ? { ...s, name } : s)),
                   }))
                 }
-                onTakeCut={() => executeCut()}
-                onAutoTransition={() => executeAutoTransition()}
-                tBarValue={tBarValue}
-                onChangeTBar={handleTBarChange}
-                transitionProgress={transitionProgress}
-                isTransitioning={isTransitioning}
+                onDeleteScene={handleDeleteScene}
+                onMoveScene={handleMoveScene}
+                onSelectLayer={setSelectedLayerId}
+                onAddSourceToScene={handleAddSourceToScene}
+                onUpdateLayer={handleUpdateLayer}
+                onDeleteLayer={(sceneId, layerId) => {
+                  setProject((prev) => ({
+                    ...prev,
+                    scenes: prev.scenes.map((sc) =>
+                      sc.id === sceneId
+                        ? { ...sc, layers: sc.layers.filter((l) => l.id !== layerId) }
+                        : sc
+                    ),
+                  }));
+                  if (selectedLayerId === layerId) setSelectedLayerId(null);
+                }}
+                onMoveLayerOrder={handleMoveLayerOrder}
               />
+            )}
 
-              <div className="flex-1 min-w-0">
-                <ProgramMonitor
-                  canvasRef={programCanvasRef}
-                  scene={programScene}
-                  fadeToBlackActive={project.fadeToBlackActive}
-                  outputActive={outputActive}
-                  overlays={project.overlays}
-                  activeOverlayIds={project.activeOverlayIds}
-                  onToggleOverlay={(ovId) =>
-                    setProject((prev) => {
-                      const active = prev.activeOverlayIds.includes(ovId);
-                      return {
-                        ...prev,
-                        activeOverlayIds: active
-                          ? prev.activeOverlayIds.filter((id) => id !== ovId)
-                          : [...prev.activeOverlayIds, ovId],
-                      };
-                    })
-                  }
-                  resolution={project.resolution}
-                  outputResolutionLabel={`${resolvedOutputSize.width}×${resolvedOutputSize.height}`}
-                  performanceMode={project.performanceMode}
-                />
-              </div>
-            </main>
+            <InputsDock
+              sources={project.sources}
+              selectedSourceId={selectedSourceId}
+              previewSourceIds={previewSourceIds}
+              programSourceIds={programSourceIds}
+              overlays={project.overlays}
+              activeOverlayIds={project.activeOverlayIds}
+              onToggleSourceOverlaySlot={handleToggleSourceOverlaySlot}
+              onSelectSource={setSelectedSourceId}
+              onOpenAddModal={(presetType) => {
+                setAddSourceInitialType(presetType);
+                setAddSourceOpen(true);
+              }}
+              onOpenQuickTimer={() => setQuickTimerOpen(true)}
+              onOpenBannerModal={() => {
+                setEditingBannerSourceId(null);
+                setBannerModalOpen(true);
+              }}
+              onOpenOverlayEffects={() => setOverlayEffectsModalOpen(true)}
+              showScenesDrawer={showScenesDrawer}
+              onToggleScenesDrawer={() => setShowScenesDrawer((v) => !v)}
+              onSendSourceToPreview={handleSendSourceToPreview}
+              onSendSourceToProgram={handleSendSourceToProgram}
+              onRenameSource={(sourceId, name) =>
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, name } : s)),
+                }))
+              }
+              onDeleteSource={handleDeleteSource}
+              onTogglePlay={(sourceId) =>
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) => {
+                    if (s.id !== sourceId) return s;
+                    const nextPlaying = !s.playback.playing;
+                    mediaRegistry.setPlaying(s.id, nextPlaying, s.audio);
+                    return { ...s, playback: { ...s.playback, playing: nextPlaying } };
+                  }),
+                }))
+              }
+              onStopSource={(sourceId) => {
+                mediaRegistry.setPlaying(sourceId, false);
+                mediaRegistry.seekSource(sourceId, 0);
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) =>
+                    s.id === sourceId
+                      ? { ...s, playback: { ...s.playback, playing: false, currentTime: 0 } }
+                      : s
+                  ),
+                }));
+              }}
+              onRestartSource={(sourceId) => {
+                mediaRegistry.seekSource(sourceId, 0);
+                const src = sourcesMap.get(sourceId);
+                mediaRegistry.setPlaying(sourceId, true, src?.audio);
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) =>
+                    s.id === sourceId
+                      ? { ...s, playback: { ...s.playback, playing: true, currentTime: 0 } }
+                      : s
+                  ),
+                }));
+              }}
+              onSeekSource={(sourceId, time) => {
+                mediaRegistry.seekSource(sourceId, time);
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) =>
+                    s.id === sourceId
+                      ? { ...s, playback: { ...s.playback, currentTime: time } }
+                      : s
+                  ),
+                }));
+              }}
+              onUpdateSource={(sourceId, patch) =>
+                setProject((prev) => ({
+                  ...prev,
+                  sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
+                }))
+              }
+              onEditSourceSettings={(sourceId) => {
+                const src = sourcesMap.get(sourceId);
+                if (src?.type === 'text' && src.textConfig?.stylePreset) {
+                  setEditingBannerSourceId(sourceId);
+                  setBannerModalOpen(true);
+                } else {
+                  setSettingsSourceId(sourceId);
+                }
+              }}
+            />
 
             <AudioMixerPanel
               sources={project.sources}
@@ -1702,82 +2142,31 @@ const StudioWorkspace: React.FC = () => {
             />
           </div>
 
-          {/* Bottom Inputs Dock */}
-          <InputsDock
-            sources={project.sources}
-            selectedSourceId={selectedSourceId}
-            previewSourceIds={previewSourceIds}
-            programSourceIds={programSourceIds}
-            onSelectSource={setSelectedSourceId}
-            onOpenAddModal={(presetType) => {
-              setAddSourceInitialType(presetType);
-              setAddSourceOpen(true);
-            }}
-            onOpenQuickTimer={() => setQuickTimerOpen(true)}
-            onSendSourceToPreview={handleSendSourceToPreview}
-            onSendSourceToProgram={handleSendSourceToProgram}
-            onRenameSource={(sourceId, name) =>
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, name } : s)),
-              }))
-            }
-            onDeleteSource={handleDeleteSource}
-            onTogglePlay={(sourceId) =>
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) => {
-                  if (s.id !== sourceId) return s;
-                  const nextPlaying = !s.playback.playing;
-                  mediaRegistry.setPlaying(s.id, nextPlaying, s.audio);
-                  return { ...s, playback: { ...s.playback, playing: nextPlaying } };
-                }),
-              }))
-            }
-            onStopSource={(sourceId) => {
-              mediaRegistry.setPlaying(sourceId, false);
-              mediaRegistry.seekSource(sourceId, 0);
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) =>
-                  s.id === sourceId
-                    ? { ...s, playback: { ...s.playback, playing: false, currentTime: 0 } }
-                    : s
-                ),
-              }));
-            }}
-            onRestartSource={(sourceId) => {
-              mediaRegistry.seekSource(sourceId, 0);
-              const src = sourcesMap.get(sourceId);
-              mediaRegistry.setPlaying(sourceId, true, src?.audio);
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) =>
-                  s.id === sourceId
-                    ? { ...s, playback: { ...s.playback, playing: true, currentTime: 0 } }
-                    : s
-                ),
-              }));
-            }}
-            onSeekSource={(sourceId, time) => {
-              mediaRegistry.seekSource(sourceId, time);
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) =>
-                  s.id === sourceId
-                    ? { ...s, playback: { ...s.playback, currentTime: time } }
-                    : s
-                ),
-              }));
-            }}
-            onUpdateSource={(sourceId, patch) =>
-              setProject((prev) => ({
-                ...prev,
-                sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
-              }))
-            }
-            onEditSourceSettings={(sourceId) => setSettingsSourceId(sourceId)}
-          />
+          {/* Barra inferior limpia de estado real del estudio */}
+          <footer className="h-6 bg-[#181B22] border-t border-[#2A2F3A] px-3 flex items-center justify-between text-[11px] text-[#9CA3AF] shrink-0">
+            <div className="flex items-center gap-2 truncate">
+              <span>Modo Estudio</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono-tabular">{project.scenes.length} escenas</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono-tabular">{project.sources.length} entradas</span>
+              <span aria-hidden="true">·</span>
+              <span>Producción local</span>
+            </div>
+            <div className="flex items-center gap-2 font-mono-tabular shrink-0">
+              <span>
+                Lienzo {project.resolution.width}×{project.resolution.height}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className={outputActive ? 'text-[#4ADE80]' : 'text-[#9CA3AF]'}>
+                {outputActive
+                  ? projectorConnected
+                    ? `Proyector activo (${resolvedOutputSize.width}×${resolvedOutputSize.height})`
+                    : 'Salida preparada (abre la pestaña de proyección)'
+                  : 'Salida externa en espera'}
+              </span>
+            </div>
+          </footer>
         </div>
       )}
 
@@ -1858,6 +2247,47 @@ const StudioWorkspace: React.FC = () => {
       <DesktopGuideModal
         open={guideModalOpen}
         onClose={() => setGuideModalOpen(false)}
+      />
+
+      <StreamConfigModal
+        open={streamModalOpen}
+        onClose={() => setStreamModalOpen(false)}
+        config={project.streamConfig || createDefaultStreamConfig()}
+        onChangeConfig={(streamConfig) =>
+          setProject((prev) => ({ ...prev, streamConfig }))
+        }
+        onOpenOverlayEffects={() => setOverlayEffectsModalOpen(true)}
+        onOpenBannerModal={() => {
+          setEditingBannerSourceId(null);
+          setBannerModalOpen(true);
+        }}
+      />
+
+      <OverlayEffectsModal
+        open={overlayEffectsModalOpen}
+        onClose={() => setOverlayEffectsModalOpen(false)}
+        overlayEffects={project.overlayEffects || createDefaultOverlayEffects()}
+        onChangeOverlayEffects={(overlayEffects) =>
+          setProject((prev) => ({ ...prev, overlayEffects }))
+        }
+        onOpenBannerCreator={() => {
+          setEditingBannerSourceId(null);
+          setBannerModalOpen(true);
+        }}
+      />
+
+      <BannerOverlayModal
+        open={bannerModalOpen}
+        onClose={() => {
+          setBannerModalOpen(false);
+          setEditingBannerSourceId(null);
+        }}
+        editingSource={
+          editingBannerSourceId
+            ? project.sources.find((s) => s.id === editingBannerSourceId) || null
+            : null
+        }
+        onSaveBanner={handleSaveBanner}
       />
     </div>
   );

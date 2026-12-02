@@ -1,10 +1,36 @@
 import {
   MediaSource,
+  OverlayEffectType,
   Scene,
   SceneLayer,
   TransitionType,
 } from '../types/studio';
 import { mediaRegistry } from './mediaRegistry';
+
+export interface AnimatedOverlayEntry {
+  layer: SceneLayer;
+  effect: OverlayEffectType;
+  phase: 'in' | 'active' | 'out';
+  progress: number; // 0..1
+}
+
+const logoImageCache = new Map<string, HTMLImageElement>();
+
+function getCachedLogoImage(dataUrl: string): HTMLImageElement | null {
+  if (!dataUrl) return null;
+  let img = logoImageCache.get(dataUrl);
+  if (!img) {
+    img = new Image();
+    img.src = dataUrl;
+    logoImageCache.set(dataUrl, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
+}
 
 function wrapText(
   ctx: CanvasRenderingContext2D,
@@ -118,10 +144,187 @@ export function renderSourceIntoRect(
     return;
   }
 
-  // 4. Text & Graphic Title Generator
+  // 4. Text & Modern Customizable Banner / Lower-Third (with or without Logo)
   if (source.type === 'text' && source.textConfig) {
     const t = source.textConfig;
     const scale = w / 1200;
+
+    if (t.stylePreset) {
+      const radius = (t.cornerRadius ?? 14) * scale;
+      const accent = t.accentColor || '#F97316';
+      const style = t.stylePreset;
+      const hasLogo = Boolean(t.showLogo);
+      const logoRight = t.logoPosition === 'right';
+
+      ctx.save();
+      if (t.shadow) {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+        ctx.shadowBlur = 22 * scale;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 8 * scale;
+      }
+
+      // Container Background
+      drawRoundedRect(ctx, 0, 0, w, h, radius);
+      if (style === 'gradient_event') {
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, t.backgroundColor || '#0F172A');
+        grad.addColorStop(1, accent);
+        ctx.globalAlpha *= Math.max(0.15, t.backgroundOpacity);
+        ctx.fillStyle = grad;
+        ctx.fill();
+      } else {
+        ctx.globalAlpha *= t.backgroundOpacity;
+        ctx.fillStyle = t.backgroundColor || '#11151E';
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Subtle border / accent bar depending on modern stylePreset
+      ctx.save();
+      if (style === 'glass_modern') {
+        drawRoundedRect(ctx, 1, 1, w - 2, h - 2, Math.max(0, radius - 1));
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+        ctx.lineWidth = Math.max(1.5, 2.5 * scale);
+        ctx.stroke();
+
+        // Sleek accent stripe along left or bottom
+        ctx.fillStyle = accent;
+        const barW = Math.max(4, 10 * scale);
+        drawRoundedRect(
+          ctx,
+          logoRight ? w - barW : 0,
+          h * 0.14,
+          barW,
+          h * 0.72,
+          barW / 2
+        );
+        ctx.fill();
+      } else if (style === 'broadcast_bar') {
+        ctx.fillStyle = accent;
+        const stripW = Math.max(6, 14 * scale);
+        ctx.fillRect(logoRight ? w - stripW : 0, 0, stripW, h);
+        ctx.fillRect(0, h - Math.max(3, 5 * scale), w, Math.max(3, 5 * scale));
+      } else if (style === 'minimal_clean') {
+        ctx.fillStyle = accent;
+        ctx.fillRect(w * 0.04, h - Math.max(3, 5 * scale), w * 0.92, Math.max(3, 5 * scale));
+      } else if (style === 'neon_dark') {
+        drawRoundedRect(ctx, 2 * scale, 2 * scale, w - 4 * scale, h - 4 * scale, radius);
+        ctx.strokeStyle = accent;
+        ctx.lineWidth = Math.max(2, 4 * scale);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Logo slot (if showLogo === true)
+      const outerPadX = Math.max(12, (t.paddingX || 26) * scale);
+      const outerPadY = Math.max(8, (t.paddingY || 14) * scale);
+      const logoBoxSize = hasLogo ? Math.min(h - outerPadY * 2, w * 0.22) : 0;
+      const logoGap = hasLogo ? Math.max(10, 20 * scale) : 0;
+
+      if (hasLogo && logoBoxSize > 8) {
+        const lx = logoRight ? w - outerPadX - logoBoxSize : outerPadX + 8 * scale;
+        const ly = (h - logoBoxSize) * 0.5;
+        const img = t.logoDataUrl ? getCachedLogoImage(t.logoDataUrl) : null;
+
+        ctx.save();
+        if (t.logoShape === 'circle') {
+          ctx.beginPath();
+          ctx.arc(lx + logoBoxSize * 0.5, ly + logoBoxSize * 0.5, logoBoxSize * 0.5, 0, Math.PI * 2);
+          ctx.clip();
+        } else if (t.logoShape !== 'square') {
+          drawRoundedRect(ctx, lx, ly, logoBoxSize, logoBoxSize, 12 * scale);
+          ctx.clip();
+        }
+
+        if (img) {
+          ctx.drawImage(img, lx, ly, logoBoxSize, logoBoxSize);
+        } else {
+          // Clean geometric broadcast mark when logo toggle is ON and custom file not selected yet
+          ctx.fillStyle = accent;
+          ctx.fillRect(lx, ly, logoBoxSize, logoBoxSize);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.beginPath();
+          ctx.moveTo(lx + logoBoxSize * 0.36, ly + logoBoxSize * 0.28);
+          ctx.lineTo(lx + logoBoxSize * 0.74, ly + logoBoxSize * 0.5);
+          ctx.lineTo(lx + logoBoxSize * 0.36, ly + logoBoxSize * 0.72);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Text region
+      const textStartX = logoRight
+        ? outerPadX
+        : outerPadX + (hasLogo ? logoBoxSize + logoGap + 8 * scale : 8 * scale);
+      const textMaxW = Math.max(
+        40,
+        w - outerPadX * 2 - (hasLogo ? logoBoxSize + logoGap + 8 * scale : 8 * scale)
+      );
+
+      ctx.save();
+      if (t.shadow) {
+        ctx.shadowColor = 'rgba(0,0,0,0.65)';
+        ctx.shadowBlur = 8 * scale;
+      }
+
+      const hasBadge = Boolean(t.badgeText && t.badgeText.trim());
+      const badgeSize = Math.max(9, Math.min(20, t.fontSize * (h / 450) * 0.38));
+      const titleSize = Math.max(12, t.fontSize * (h / 450));
+      const subSize = Math.max(10, titleSize * 0.54);
+
+      ctx.font = `700 ${titleSize}px "${t.fontFamily || 'Segoe UI'}", sans-serif`;
+      const titleLines = wrapText(ctx, t.title, textMaxW);
+      ctx.font = `500 ${subSize}px "${t.fontFamily || 'Segoe UI'}", sans-serif`;
+      const subLines = wrapText(ctx, t.subtitle, textMaxW);
+
+      const badgeH = hasBadge ? badgeSize * 1.45 + 4 * scale : 0;
+      const titleLH = titleSize * 1.15;
+      const subLH = subSize * 1.25;
+      const gap = titleLines.length > 0 && subLines.length > 0 ? 5 * scale : 0;
+      const totalH = badgeH + titleLines.length * titleLH + subLines.length * subLH + gap;
+
+      let yCursor = (h - totalH) * 0.5;
+      if (t.verticalAlign === 'top') yCursor = outerPadY;
+      else if (t.verticalAlign === 'bottom') yCursor = h - totalH - outerPadY;
+
+      const anchorX =
+        t.align === 'left'
+          ? textStartX
+          : t.align === 'right'
+          ? textStartX + textMaxW
+          : textStartX + textMaxW * 0.5;
+
+      ctx.textAlign = t.align;
+      ctx.textBaseline = 'top';
+
+      if (hasBadge) {
+        ctx.font = `700 ${badgeSize}px "${t.fontFamily || 'Segoe UI'}", sans-serif`;
+        ctx.fillStyle = accent;
+        ctx.fillText(t.badgeText!.trim().toUpperCase(), anchorX, yCursor);
+        yCursor += badgeH;
+      }
+
+      ctx.font = `700 ${titleSize}px "${t.fontFamily || 'Segoe UI'}", sans-serif`;
+      ctx.fillStyle = t.color;
+      for (const line of titleLines) {
+        ctx.fillText(line, anchorX, yCursor);
+        yCursor += titleLH;
+      }
+
+      yCursor += gap;
+      ctx.font = `500 ${subSize}px "${t.fontFamily || 'Segoe UI'}", sans-serif`;
+      ctx.fillStyle = t.subtitleColor;
+      for (const line of subLines) {
+        ctx.fillText(line, anchorX, yCursor);
+        yCursor += subLH;
+      }
+
+      ctx.restore();
+      return;
+    }
+
     const padX = t.paddingX * scale;
     const padY = t.paddingY * scale;
 
@@ -380,7 +583,8 @@ export function renderSceneToCanvas(
   sourcesMap: Map<string, MediaSource>,
   overlays: SceneLayer[] = [],
   activeOverlayIds: string[] = [],
-  selectedLayerId?: string | null
+  selectedLayerId?: string | null,
+  animatedOverlays?: AnimatedOverlayEntry[]
 ): void {
   ctx.clearRect(0, 0, width, height);
   ctx.fillStyle = '#090A0D';
@@ -444,30 +648,92 @@ export function renderSceneToCanvas(
     }
   }
 
-  // Render active global overlays
-  if (activeOverlayIds.length > 0) {
-    const activeOverlays = overlays
-      .filter((o) => activeOverlayIds.includes(o.id) && o.visible)
-      .sort((a, b) => a.zIndex - b.zIndex);
+  // Render active & animated global overlays (with real Entry / Exit animations!)
+  const entriesToDraw: AnimatedOverlayEntry[] =
+    animatedOverlays && animatedOverlays.length > 0
+      ? [...animatedOverlays].sort((a, b) => a.layer.zIndex - b.layer.zIndex)
+      : overlays
+          .filter((o) => activeOverlayIds.includes(o.id) && o.visible)
+          .sort((a, b) => a.zIndex - b.zIndex)
+          .map((layer) => ({
+            layer,
+            effect: 'cut' as OverlayEffectType,
+            phase: 'active' as const,
+            progress: 1,
+          }));
 
-    for (const layer of activeOverlays) {
-      const source = sourcesMap.get(layer.sourceId);
-      if (!source) continue;
-      const lx = layer.x * width;
-      const ly = layer.y * height;
-      const lw = layer.width * width;
-      const lh = layer.height * height;
+  for (const entry of entriesToDraw) {
+    const { layer, effect, phase, progress } = entry;
+    if (!layer.visible) continue;
+    const source = sourcesMap.get(layer.sourceId);
+    if (!source) continue;
 
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity));
-      ctx.translate(lx + lw * 0.5, ly + lh * 0.5);
-      if (layer.rotation !== 0) {
-        ctx.rotate((layer.rotation * Math.PI) / 180);
+    // Visibility factor v: 0 = hidden, 1 = fully shown
+    const rawT =
+      phase === 'active'
+        ? 1
+        : phase === 'in'
+        ? easeOutCubic(progress)
+        : 1 - easeOutCubic(progress);
+    const v = effect === 'cut' ? (phase === 'out' ? 0 : 1) : rawT;
+    if (v <= 0.002) continue;
+
+    let lx = layer.x * width;
+    let ly = layer.y * height;
+    const lw = layer.width * width;
+    const lh = layer.height * height;
+    let alpha = Math.max(0, Math.min(1, layer.opacity));
+    let scaleFactor = 1;
+    let wipeRatio = 1;
+
+    if (phase !== 'active' && effect !== 'cut') {
+      switch (effect) {
+        case 'fade':
+          alpha *= v;
+          break;
+        case 'slide_left':
+          lx = lx - (1 - v) * (lx + lw + width * 0.05);
+          alpha *= Math.min(1, v * 1.3);
+          break;
+        case 'slide_right':
+          lx = lx + (1 - v) * (width - lx + width * 0.05);
+          alpha *= Math.min(1, v * 1.3);
+          break;
+        case 'slide_up':
+          ly = ly + (1 - v) * (height - ly + height * 0.05);
+          alpha *= Math.min(1, v * 1.3);
+          break;
+        case 'slide_down':
+          ly = ly - (1 - v) * (ly + lh + height * 0.05);
+          alpha *= Math.min(1, v * 1.3);
+          break;
+        case 'zoom':
+          scaleFactor = 0.65 + 0.35 * v;
+          alpha *= v;
+          break;
+        case 'wipe':
+          wipeRatio = v;
+          break;
       }
-      ctx.translate(-lw * 0.5, -lh * 0.5);
-      renderSourceIntoRect(ctx, source, lw, lh, layer.crop);
-      ctx.restore();
     }
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (wipeRatio < 1) {
+      ctx.beginPath();
+      ctx.rect(lx, ly, lw * wipeRatio, lh);
+      ctx.clip();
+    }
+    ctx.translate(lx + lw * 0.5, ly + lh * 0.5);
+    if (layer.rotation !== 0) {
+      ctx.rotate((layer.rotation * Math.PI) / 180);
+    }
+    if (scaleFactor !== 1) {
+      ctx.scale(scaleFactor, scaleFactor);
+    }
+    ctx.translate(-lw * 0.5, -lh * 0.5);
+    renderSourceIntoRect(ctx, source, lw, lh, layer.crop);
+    ctx.restore();
   }
 }
 
