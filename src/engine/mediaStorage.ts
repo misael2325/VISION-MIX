@@ -110,6 +110,10 @@ export function saveProjectAutosave(project: StudioProject): void {
   try {
     const serializable: StudioProject = {
       ...project,
+      cameraOutputs: (project.cameraOutputs || []).map((o) => ({
+        ...o,
+        active: false,
+      })),
       sources: project.sources.map((src) => ({
         ...src,
         url: src.blobKey ? undefined : src.url,
@@ -119,6 +123,8 @@ export function saveProjectAutosave(project: StudioProject): void {
           src.type === 'screen' ||
           src.type === 'window'
             ? 'offline'
+            : src.type === 'remote_cam' || src.type === 'ip_stream'
+            ? 'ready'
             : src.status,
       })),
     };

@@ -32,6 +32,8 @@ import {
   Zap,
   Sparkles,
   Layers,
+  Smartphone,
+  Wifi,
 } from 'lucide-react';
 import { MediaSource, SceneLayer, SourceType } from '../types/studio';
 import { renderSourceIntoRect } from '../engine/compositor';
@@ -86,6 +88,10 @@ function SourceTypeIcon({ type }: { type: SourceType }) {
       return <Camera className={cls} />;
     case 'hdmi':
       return <Cable className={cls} />;
+    case 'remote_cam':
+      return <Smartphone className={cls} />;
+    case 'ip_stream':
+      return <Wifi className={cls} />;
     case 'screen':
       return <Monitor className={cls} />;
     case 'window':
@@ -105,34 +111,95 @@ function SourceTypeIcon({ type }: { type: SourceType }) {
   }
 }
 
-const SourceThumbnailCanvas: React.FC<{ source: MediaSource }> = ({ source }) => {
+const SourceThumbnailCanvas: React.FC<{ source: MediaSource }> = React.memo(({ source }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  const visibleRef = useRef(true);
+  const drawNowRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+
     let active = true;
     let timerId = 0;
 
-    const draw = () => {
-      if (!active) return;
+    const paint = () => {
+      if (!active || !visibleRef.current) return;
       const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
+      const curr = sourceRef.current;
+      if (canvas && curr) {
+        const ctx = canvas.getContext('2d', { alpha: false });
         if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
           ctx.fillStyle = '#090B0E';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
-          renderSourceIntoRect(ctx, source, canvas.width, canvas.height);
+          renderSourceIntoRect(ctx, curr, canvas.width, canvas.height);
         }
       }
-      timerId = window.setTimeout(draw, 200);
     };
-    draw();
+
+    const scheduleNext = () => {
+      if (!active) return;
+      const curr = sourceRef.current;
+      const isLiveVideo =
+        curr.type === 'camera' ||
+        curr.type === 'hdmi' ||
+        curr.type === 'remote_cam' ||
+        curr.type === 'ip_stream' ||
+        curr.type === 'screen' ||
+        curr.type === 'window' ||
+        ((curr.type === 'video' || curr.type === 'loop_video' || curr.type === 'playlist') &&
+          curr.playback.playing) ||
+        (curr.type === 'clock' && (curr.clockConfig?.running || curr.clockConfig?.mode === 'clock'));
+
+      const delay = isLiveVideo ? 160 : 900;
+      timerId = window.setTimeout(() => {
+        paint();
+        scheduleNext();
+      }, delay);
+    };
+
+    drawNowRef.current = paint;
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver === 'function') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          visibleRef.current = Boolean(entries[0]?.isIntersecting);
+          if (visibleRef.current) paint();
+        },
+        { threshold: 0.05 }
+      );
+      observer.observe(el);
+    }
+
+    paint();
+    scheduleNext();
 
     return () => {
       active = false;
+      drawNowRef.current = null;
       window.clearTimeout(timerId);
+      observer?.disconnect();
     };
-  }, [source]);
+  }, [source.id]);
+
+  // Repaint immediately on static edits (text/color/slide/status changes) without recreating timers
+  useEffect(() => {
+    drawNowRef.current?.();
+  }, [
+    source.name,
+    source.status,
+    source.textConfig,
+    source.colorConfig,
+    source.clockConfig?.remainingSeconds,
+    source.clockConfig?.elapsedSeconds,
+    source.presentationConfig?.currentIndex,
+    source.playlistConfig?.currentIndex,
+    source.cameraConfig?.mirrorX,
+    source.cameraConfig?.flipY,
+  ]);
 
   return (
     <canvas
@@ -142,9 +209,9 @@ const SourceThumbnailCanvas: React.FC<{ source: MediaSource }> = ({ source }) =>
       className="w-full aspect-video bg-[#090B0E] block"
     />
   );
-};
+});
 
-export const InputsDock: React.FC<InputsDockProps> = ({
+export const InputsDock: React.FC<InputsDockProps> = React.memo(({
   sources,
   selectedSourceId,
   previewSourceIds,
@@ -179,7 +246,7 @@ export const InputsDock: React.FC<InputsDockProps> = ({
     if (filterType === 'media')
       return ['video', 'loop_video', 'audio', 'image', 'playlist', 'presentation'].includes(s.type);
     if (filterType === 'live')
-      return ['camera', 'hdmi', 'screen', 'window', 'browser'].includes(s.type);
+      return ['camera', 'hdmi', 'remote_cam', 'ip_stream', 'screen', 'window', 'browser'].includes(s.type);
     return ['text', 'clock', 'color'].includes(s.type);
   });
 
@@ -738,4 +805,4 @@ export const InputsDock: React.FC<InputsDockProps> = ({
       </div>
     </section>
   );
-};
+});

@@ -97,5 +97,6 @@ export function createDefaultProject(): StudioProject {
     shortcuts: DEFAULT_SHORTCUTS,
     streamConfig: createDefaultStreamConfig(),
     overlayEffects: createDefaultOverlayEffects(),
+    cameraOutputs: [],
   };
 }

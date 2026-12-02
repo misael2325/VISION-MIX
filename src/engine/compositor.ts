@@ -95,6 +95,15 @@ export function renderSourceIntoRect(
 ): void {
   const asset = mediaRegistry.getAsset(source.id);
 
+  const cam = source.cameraConfig;
+  const hasCamTransform = Boolean(
+    cam &&
+      (cam.mirrorX ||
+        cam.flipY ||
+        (cam.brightness !== undefined && cam.brightness !== 1) ||
+        (cam.contrast !== undefined && cam.contrast !== 1))
+  );
+
   // 1. Video / Live Stream / Playlist video
   if (
     asset &&
@@ -109,11 +118,24 @@ export function renderSourceIntoRect(
     const sy = vh * crop.top;
     const sw = Math.max(1, vw * (1 - crop.left - crop.right));
     const sh = Math.max(1, vh * (1 - crop.top - crop.bottom));
-    ctx.drawImage(asset.videoEl, sx, sy, sw, sh, 0, 0, w, h);
+    if (hasCamTransform && cam) {
+      ctx.save();
+      const b = cam.brightness ?? 1;
+      const c = cam.contrast ?? 1;
+      if (b !== 1 || c !== 1) {
+        ctx.filter = `brightness(${b}) contrast(${c})`;
+      }
+      ctx.translate(cam.mirrorX ? w : 0, cam.flipY ? h : 0);
+      ctx.scale(cam.mirrorX ? -1 : 1, cam.flipY ? -1 : 1);
+      ctx.drawImage(asset.videoEl, sx, sy, sw, sh, 0, 0, w, h);
+      ctx.restore();
+    } else {
+      ctx.drawImage(asset.videoEl, sx, sy, sw, sh, 0, 0, w, h);
+    }
     return;
   }
 
-  // 2. Image / Playlist image
+  // 2. Image / Playlist image / MJPEG camera stream
   if (asset && asset.kind === 'image' && asset.imageEl && asset.imageEl.complete && asset.imageEl.naturalWidth > 0) {
     const iw = asset.imageEl.naturalWidth;
     const ih = asset.imageEl.naturalHeight;
@@ -121,7 +143,20 @@ export function renderSourceIntoRect(
     const sy = ih * crop.top;
     const sw = Math.max(1, iw * (1 - crop.left - crop.right));
     const sh = Math.max(1, ih * (1 - crop.top - crop.bottom));
-    ctx.drawImage(asset.imageEl, sx, sy, sw, sh, 0, 0, w, h);
+    if (hasCamTransform && cam) {
+      ctx.save();
+      const b = cam.brightness ?? 1;
+      const c = cam.contrast ?? 1;
+      if (b !== 1 || c !== 1) {
+        ctx.filter = `brightness(${b}) contrast(${c})`;
+      }
+      ctx.translate(cam.mirrorX ? w : 0, cam.flipY ? h : 0);
+      ctx.scale(cam.mirrorX ? -1 : 1, cam.flipY ? -1 : 1);
+      ctx.drawImage(asset.imageEl, sx, sy, sw, sh, 0, 0, w, h);
+      ctx.restore();
+    } else {
+      ctx.drawImage(asset.imageEl, sx, sy, sw, sh, 0, 0, w, h);
+    }
     return;
   }
 
@@ -558,7 +593,36 @@ export function renderSourceIntoRect(
   const labelFont = Math.max(12, Math.min(26, w * 0.024));
   ctx.font = `600 ${labelFont}px "Segoe UI", system-ui, sans-serif`;
 
-  if (source.type === 'browser') {
+  if (source.type === 'remote_cam') {
+    const modeLabel =
+      source.cameraConfig?.mode === 'vdo_ninja'
+        ? 'VDO.Ninja / OBS.Ninja'
+        : 'Cámara Móvil / WebRTC Link';
+    ctx.fillText(`${source.name} — ${modeLabel}`, w * 0.5, h * 0.45);
+    ctx.font = `400 ${labelFont * 0.72}px "Segoe UI", system-ui, sans-serif`;
+    ctx.fillStyle = '#64748B';
+    ctx.fillText(
+      source.cameraConfig?.mode === 'vdo_ninja'
+        ? source.cameraConfig?.vdoNinjaUrl
+          ? 'Conectando directamente con OBS.Ninja / VDO.Ninja...'
+          : 'Configura el link ?view=... de OBS.Ninja / VDO.Ninja en ajustes'
+        : 'Esperando conexión desde el enlace QR / WebRTC en dispositivo remoto',
+      w * 0.5,
+      h * 0.56
+    );
+  } else if (source.type === 'ip_stream') {
+    const proto = (source.cameraConfig?.mode || 'ndi').toUpperCase();
+    ctx.fillText(`${source.name} (${proto}) — Esperando señal de red`, w * 0.5, h * 0.45);
+    ctx.font = `400 ${labelFont * 0.72}px "Cascadia Mono", "Consolas", monospace`;
+    ctx.fillStyle = '#64748B';
+    ctx.fillText(
+      source.cameraConfig?.ndiSourceName ||
+        source.cameraConfig?.streamUrl ||
+        'Configura la dirección SRT / NDI / WHEP / RTSP en ajustes',
+      w * 0.5,
+      h * 0.56
+    );
+  } else if (source.type === 'browser') {
     ctx.fillText(`Navegador Web: ${source.browserUrl || source.name}`, w * 0.5, h * 0.46);
     ctx.font = `400 ${labelFont * 0.72}px "Cascadia Mono", "Consolas", monospace`;
     ctx.fillStyle = '#64748B';
@@ -567,7 +631,7 @@ export function renderSourceIntoRect(
     ctx.fillText(`${source.name} — Esperando señal de dispositivo`, w * 0.5, h * 0.48);
     ctx.font = `400 ${labelFont * 0.72}px "Segoe UI", system-ui, sans-serif`;
     ctx.fillStyle = '#64748B';
-    ctx.fillText('Active la fuente desde el panel inferior para iniciar la captura', w * 0.5, h * 0.58);
+    ctx.fillText('Active o reconecte la cámara desde sus ajustes', w * 0.5, h * 0.58);
   } else if (source.type === 'audio') {
     ctx.fillText(`Pista de Audio: ${source.name}`, w * 0.5, h * 0.5);
   } else {

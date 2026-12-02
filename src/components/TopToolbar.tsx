@@ -14,6 +14,7 @@ import {
   Cpu,
   ExternalLink,
   Radio,
+  Video,
 } from 'lucide-react';
 import { OutputContentMode, OutputScreenInfo } from '../types/studio';
 
@@ -36,7 +37,10 @@ interface TopToolbarProps {
   onOpenGuideModal: () => void;
   onOpenHardwareModal: () => void;
   onOpenStreamModal: () => void;
+  onOpenCameraBroadcastModal: () => void;
   streamDestinationsCount?: number;
+  isLiveStreaming?: boolean;
+  cameraOutputsCount?: number;
   selectedScreen: OutputScreenInfo | undefined;
   screensCount: number;
   outputContentMode: OutputContentMode;
@@ -71,7 +75,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenGuideModal,
   onOpenHardwareModal,
   onOpenStreamModal,
+  onOpenCameraBroadcastModal,
   streamDestinationsCount = 0,
+  isLiveStreaming = false,
+  cameraOutputsCount = 0,
   selectedScreen,
   screensCount,
   outputContentMode,
@@ -280,14 +287,33 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         <button
           type="button"
           onClick={onOpenStreamModal}
-          className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-xs bg-[#21252F] hover:bg-[#2B303D] border border-[#323846] text-[11px] font-medium text-[#D1D5DB] whitespace-nowrap"
-          title="Configurar transmisión futura (YouTube, Facebook, Twitch, Multiplataforma)"
+          className={`hidden sm:flex items-center gap-1 px-2 py-1 rounded-xs border text-[11px] font-medium whitespace-nowrap ${
+            isLiveStreaming
+              ? 'bg-[#DC2626] hover:bg-[#B91C1C] border-[#EF4444] text-white font-bold'
+              : 'bg-[#21252F] hover:bg-[#2B303D] border-[#323846] text-[#D1D5DB]'
+          }`}
+          title="Configurar transmisión en vivo (Google/YouTube, Facebook, Twitch, Multiplataforma)"
         >
-          <Radio className="w-3 h-3 text-[#F97316]" />
-          <span>Transmisión</span>
-          {streamDestinationsCount > 0 && (
+          <Radio className={`w-3 h-3 ${isLiveStreaming ? 'text-white animate-pulse' : 'text-[#F97316]'}`} />
+          <span>{isLiveStreaming ? 'EN VIVO' : 'Transmisión'}</span>
+          {streamDestinationsCount > 0 && !isLiveStreaming && (
             <span className="text-[10px] font-mono-tabular font-bold text-[#4ADE80]">
               ({streamDestinationsCount})
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCameraBroadcastModal}
+          className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-xs bg-[#21252F] hover:bg-[#2B303D] border border-[#323846] text-[11px] font-medium text-[#D1D5DB] whitespace-nowrap"
+          title="Transmitir cámara o salida por SRT, NDI, VDO.Ninja / OBS.Ninja o Link WebRTC"
+        >
+          <Video className="w-3 h-3 text-[#22C55E]" />
+          <span>Salidas IP / SRT</span>
+          {cameraOutputsCount > 0 && (
+            <span className="text-[10px] font-mono-tabular font-bold text-[#4ADE80]">
+              ({cameraOutputsCount})
             </span>
           )}
         </button>

@@ -1,19 +1,42 @@
-import React from 'react';
-import { X, ArrowUp, ArrowDown, Trash2, Plus } from 'lucide-react';
+import React, { useState } from 'react';
+import {
+  X,
+  ArrowUp,
+  ArrowDown,
+  Trash2,
+  Plus,
+  RefreshCw,
+  Wifi,
+  Copy,
+  Check,
+  ExternalLink,
+  MonitorUp,
+} from 'lucide-react';
 import { MediaSource, PlaylistItem } from '../types/studio';
 import { saveMediaBlob } from '../engine/mediaStorage';
+import { mediaRegistry } from '../engine/mediaRegistry';
+import { captureExternalWindowStream, connectWhepStream } from '../engine/webrtcEngine';
+import { QrCodeBox } from './QrCodeBox';
 
 interface SourceSettingsModalProps {
   source: MediaSource | null;
   onClose: () => void;
   onUpdateSource: (sourceId: string, patch: Partial<MediaSource>) => void;
+  onOpenCameraBroadcast?: (sourceId: string) => void;
+  onReconnectVdoNinja?: (sourceId: string) => void;
 }
 
 export const SourceSettingsModal: React.FC<SourceSettingsModalProps> = ({
   source,
   onClose,
   onUpdateSource,
+  onOpenCameraBroadcast,
+  onReconnectVdoNinja,
 }) => {
+  const [busyAction, setBusyAction] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
   if (!source) return null;
 
   const handleAddPlaylistFiles = async (files: FileList | null) => {
@@ -88,6 +111,360 @@ export const SourceSettingsModal: React.FC<SourceSettingsModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+          {/* Ajustes avanzados de Cámara (USB, HDMI, Remota, OBS.Ninja, IP/SRT/NDI) */}
+          {(source.type === 'camera' ||
+            source.type === 'hdmi' ||
+            source.type === 'remote_cam' ||
+            source.type === 'ip_stream') && (
+            <div className="bg-[#121419] border border-[#2A2E37] rounded p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  Ajustes de Cámara y Captura
+                </span>
+                {onOpenCameraBroadcast && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCameraBroadcast(source.id);
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#16A34A] hover:bg-[#15803D] text-[11px] font-bold text-white"
+                  >
+                    <Wifi className="w-3.5 h-3.5" />
+                    <span>Transmitir cámara (SRT / NDI / Link)</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Espejo, Volteo, Brillo y Contraste en tiempo real */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-center">
+                <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(source.cameraConfig?.mirrorX)}
+                    onChange={(e) =>
+                      onUpdateSource(source.id, {
+                        cameraConfig: {
+                          ...(source.cameraConfig || { mode: 'usb' }),
+                          mirrorX: e.target.checked,
+                        },
+                      })
+                    }
+                    className="accent-[#EA580C]"
+                  />
+                  <span>Espejo H</span>
+                </label>
+
+                <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(source.cameraConfig?.flipY)}
+                    onChange={(e) =>
+                      onUpdateSource(source.id, {
+                        cameraConfig: {
+                          ...(source.cameraConfig || { mode: 'usb' }),
+                          flipY: e.target.checked,
+                        },
+                      })
+                    }
+                    className="accent-[#EA580C]"
+                  />
+                  <span>Voltear V</span>
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] text-[#9CA3AF]">
+                  Brillo ({Math.round((source.cameraConfig?.brightness ?? 1) * 100)}%)
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1.6}
+                    step={0.05}
+                    value={source.cameraConfig?.brightness ?? 1}
+                    onChange={(e) =>
+                      onUpdateSource(source.id, {
+                        cameraConfig: {
+                          ...(source.cameraConfig || { mode: 'usb' }),
+                          brightness: parseFloat(e.target.value),
+                        },
+                      })
+                    }
+                    className="studio-slider"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1 text-[11px] text-[#9CA3AF]">
+                  Contraste ({Math.round((source.cameraConfig?.contrast ?? 1) * 100)}%)
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1.6}
+                    step={0.05}
+                    value={source.cameraConfig?.contrast ?? 1}
+                    onChange={(e) =>
+                      onUpdateSource(source.id, {
+                        cameraConfig: {
+                          ...(source.cameraConfig || { mode: 'usb' }),
+                          contrast: parseFloat(e.target.value),
+                        },
+                      })
+                    }
+                    className="studio-slider"
+                  />
+                </label>
+              </div>
+
+              {/* Cámara Remota WebRTC QR */}
+              {source.type === 'remote_cam' &&
+                source.cameraConfig?.mode !== 'vdo_ninja' &&
+                source.cameraConfig?.roomId && (() => {
+                  const link =
+                    typeof window !== 'undefined'
+                      ? `${window.location.origin}${window.location.pathname}?cam=${source.cameraConfig!.roomId}`
+                      : `?cam=${source.cameraConfig!.roomId}`;
+                  return (
+                    <div className="bg-[#0D0F14] border border-[#262B36] rounded p-2.5 flex flex-wrap items-center gap-3">
+                      <QrCodeBox value={link} size={96} />
+                      <div className="flex-1 min-w-[200px] space-y-1.5">
+                        <div className="text-[11px] text-[#9CA3AF]">
+                          Enlace de cámara móvil / remota (WebRTC directo):
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            readOnly
+                            value={link}
+                            className="flex-1 px-2 py-1 bg-[#161922] border border-[#2E3440] rounded text-[11px] font-mono-tabular text-[#4ADE80]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(link);
+                              setCopiedLink(true);
+                              setTimeout(() => setCopiedLink(false), 1800);
+                            }}
+                            className="px-2 py-1 rounded bg-[#242834] text-white flex items-center gap-1"
+                          >
+                            {copiedLink ? <Check className="w-3 h-3 text-[#4ADE80]" /> : <Copy className="w-3 h-3" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+              {/* VDO.Ninja / OBS.Ninja Link + Reconexión Directa + Captura */}
+              {source.type === 'remote_cam' && source.cameraConfig?.mode === 'vdo_ninja' && (
+                <div className="bg-[#0D0F14] border border-[#262B36] rounded p-2.5 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-[#9CA3AF]">Estado WebRTC directo:</span>
+                    <span
+                      className={`font-semibold ${
+                        source.status === 'live' ? 'text-[#4ADE80]' : 'text-[#FBBF24]'
+                      }`}
+                    >
+                      {source.status === 'live'
+                        ? 'Conectado en vivo'
+                        : 'Esperando señal de OBS.Ninja / VDO.Ninja...'}
+                    </span>
+                  </div>
+                  <label className="flex flex-col gap-1 text-[11px] text-[#9CA3AF]">
+                    Enlace VDO.Ninja / OBS.Ninja
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="url"
+                        value={source.cameraConfig.vdoNinjaUrl || ''}
+                        onChange={(e) =>
+                          onUpdateSource(source.id, {
+                            status: 'ready',
+                            cameraConfig: {
+                              ...source.cameraConfig!,
+                              vdoNinjaUrl: e.target.value,
+                            },
+                          })
+                        }
+                        className="flex-1 px-2 py-1 bg-[#161922] border border-[#2E3440] rounded text-white font-mono-tabular"
+                      />
+                      {source.cameraConfig.vdoNinjaUrl && (
+                        <a
+                          href={source.cameraConfig.vdoNinjaUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-2.5 py-1 rounded bg-[#242834] hover:bg-[#313746] text-white flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Abrir</span>
+                        </a>
+                      )}
+                    </div>
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onReconnectVdoNinja) {
+                          onReconnectVdoNinja(source.id);
+                        } else {
+                          onUpdateSource(source.id, {
+                            status: 'ready',
+                            cameraConfig: {
+                              ...source.cameraConfig!,
+                              vdoNinjaUrl: `${(source.cameraConfig?.vdoNinjaUrl || '').trim()}`,
+                            },
+                          });
+                        }
+                      }}
+                      className="flex-1 py-1.5 px-2.5 rounded bg-[#16A34A] hover:bg-[#15803D] text-white font-bold flex items-center justify-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reconectar enlace directo</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={async () => {
+                        setBusyAction(true);
+                        setActionError(null);
+                        try {
+                          const stream = await captureExternalWindowStream(true);
+                          mediaRegistry.attachLiveStream(source, stream);
+                          onUpdateSource(source.id, { status: 'live' });
+                        } catch (err) {
+                          setActionError(
+                            err instanceof Error ? err.message : 'Captura cancelada'
+                          );
+                        } finally {
+                          setBusyAction(false);
+                        }
+                      }}
+                      className="py-1.5 px-2.5 rounded bg-[#242834] hover:bg-[#313746] text-white font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <MonitorUp className="w-3.5 h-3.5 text-[#F97316]" />
+                      <span>Capturar pestaña/ventana</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Reconexión para USB / HDMI / IP */}
+              {(source.type === 'camera' || source.type === 'hdmi') && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={async () => {
+                    setBusyAction(true);
+                    setActionError(null);
+                    try {
+                      const stream = await navigator.mediaDevices.getUserMedia({
+                        video: source.deviceId
+                          ? {
+                              deviceId: { exact: source.deviceId },
+                              width: { ideal: source.width || 1920 },
+                              height: { ideal: source.height || 1080 },
+                              frameRate: { ideal: source.cameraConfig?.fps || 60 },
+                            }
+                          : { width: { ideal: 1920 }, height: { ideal: 1080 } },
+                        audio: source.cameraConfig?.audioDeviceId !== 'none',
+                      });
+                      mediaRegistry.attachLiveStream(source, stream);
+                      onUpdateSource(source.id, { status: 'live' });
+                    } catch (err) {
+                      setActionError(
+                        err instanceof Error ? err.message : 'No se pudo reconectar la cámara'
+                      );
+                    } finally {
+                      setBusyAction(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded bg-[#232732] hover:bg-[#313746] text-white font-semibold flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[#F97316]" />
+                  <span>Reconectar dispositivo de video</span>
+                </button>
+              )}
+
+              {source.type === 'ip_stream' && source.cameraConfig && (
+                <div className="bg-[#0D0F14] border border-[#262B36] rounded p-2.5 space-y-2">
+                  <label className="flex flex-col gap-1 text-[11px] text-[#9CA3AF]">
+                    URL / Dirección IP ({source.cameraConfig.mode.toUpperCase()})
+                    <input
+                      type="text"
+                      value={source.cameraConfig.streamUrl || ''}
+                      onChange={(e) =>
+                        onUpdateSource(source.id, {
+                          cameraConfig: {
+                            ...source.cameraConfig!,
+                            streamUrl: e.target.value,
+                          },
+                        })
+                      }
+                      className="px-2 py-1 bg-[#161922] border border-[#2E3440] rounded text-white font-mono-tabular"
+                    />
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {source.cameraConfig.mode === 'whep' && (
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        onClick={async () => {
+                          setBusyAction(true);
+                          setActionError(null);
+                          try {
+                            const conn = await connectWhepStream(
+                              source.cameraConfig!.streamUrl || '',
+                              source.cameraConfig!.whepToken
+                            );
+                            mediaRegistry.attachLiveStream(source, conn.stream);
+                            onUpdateSource(source.id, { status: 'live' });
+                          } catch (err) {
+                            setActionError(
+                              err instanceof Error ? err.message : 'Error al conectar WHEP'
+                            );
+                          } finally {
+                            setBusyAction(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded bg-[#0D9488] hover:bg-[#0F766E] text-white font-bold flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Reconectar WHEP WebRTC</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={async () => {
+                        setBusyAction(true);
+                        setActionError(null);
+                        try {
+                          const stream = await captureExternalWindowStream(true);
+                          mediaRegistry.attachLiveStream(source, stream);
+                          onUpdateSource(source.id, { status: 'live' });
+                        } catch (err) {
+                          setActionError(
+                            err instanceof Error ? err.message : 'Captura cancelada'
+                          );
+                        } finally {
+                          setBusyAction(false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded bg-[#232732] hover:bg-[#313746] text-white font-semibold flex items-center gap-1.5"
+                    >
+                      <MonitorUp className="w-3.5 h-3.5 text-[#60A5FA]" />
+                      <span>Capturar ventana NDI/SRT Studio Monitor</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {actionError && (
+                <div className="text-[11px] text-[#FCA5A5] bg-[#DC2626]/20 border border-[#EF4444]/40 rounded px-2 py-1">
+                  {actionError}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Playback Automation for Video / Audio / Playlist */}
           {(source.type === 'video' ||
             source.type === 'loop_video' ||

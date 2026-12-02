@@ -81,6 +81,8 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
       s.type === 'playlist' ||
       s.type === 'camera' ||
       s.type === 'hdmi' ||
+      s.type === 'remote_cam' ||
+      s.type === 'ip_stream' ||
       s.type === 'screen' ||
       s.type === 'window'
   );

@@ -16,6 +16,7 @@ interface ChannelNodes {
 class StudioAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private masterStreamDest: MediaStreamAudioDestinationNode | null = null;
   private masterSplitter: ChannelSplitterNode | null = null;
   private masterAnalyserL: AnalyserNode | null = null;
   private masterAnalyserR: AnalyserNode | null = null;
@@ -38,6 +39,7 @@ class StudioAudioEngine {
       if (!AudioCtx) return null;
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
+      this.masterStreamDest = this.ctx.createMediaStreamDestination();
       this.masterSplitter = this.ctx.createChannelSplitter(2);
       this.masterAnalyserL = this.ctx.createAnalyser();
       this.masterAnalyserR = this.ctx.createAnalyser();
@@ -49,6 +51,7 @@ class StudioAudioEngine {
       this.masterGain.connect(this.masterSplitter);
       this.masterSplitter.connect(this.masterAnalyserL, 0);
       this.masterSplitter.connect(this.masterAnalyserR, 1);
+      this.masterGain.connect(this.masterStreamDest);
       this.masterGain.connect(this.ctx.destination);
       this.applyMasterGain();
     }
@@ -60,6 +63,11 @@ class StudioAudioEngine {
 
   public unlock(): void {
     this.ensureContext();
+  }
+
+  public getMasterAudioStream(): MediaStream | null {
+    this.ensureContext();
+    return this.masterStreamDest?.stream || null;
   }
 
   public setMaster(volume: number, muted: boolean): void {

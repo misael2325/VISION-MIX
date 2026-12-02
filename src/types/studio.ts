@@ -12,7 +12,9 @@ export type SourceType =
   | 'loop_video'
   | 'playlist'
   | 'text'
-  | 'clock';
+  | 'clock'
+  | 'remote_cam'
+  | 'ip_stream';
 
 export type SceneCategory =
   | 'General'
@@ -47,7 +49,13 @@ export type StreamPlatformType =
   | 'tiktok'
   | 'instagram'
   | 'custom_rtmp'
-  | 'srt';
+  | 'srt'
+  | 'ndi'
+  | 'vdo_ninja'
+  | 'webrtc_whip'
+  | 'webrtc_link'
+  | 'rtsp'
+  | 'udp_mpegts';
 
 export interface StreamDestination {
   id: string;
@@ -58,6 +66,14 @@ export interface StreamDestination {
   streamKey: string;
   useCustomBitrate?: boolean;
   customBitrateKbps?: number;
+  connectionMode?: 'account' | 'stream_key';
+  accountLabel?: string;
+  accountHandle?: string;
+  channelTitle?: string;
+  youtubeBroadcastId?: string;
+  youtubeStreamId?: string;
+  youtubeWatchUrl?: string;
+  privacyStatus?: 'public' | 'unlisted' | 'private';
 }
 
 export interface StreamSettingsConfig {
@@ -218,6 +234,75 @@ export interface MediaPlaybackState {
   pauseOnExitProgram: boolean;
 }
 
+export type CameraCaptureMode =
+  | 'usb'
+  | 'hdmi'
+  | 'vdo_ninja'
+  | 'webrtc_qr'
+  | 'ndi'
+  | 'srt'
+  | 'whep'
+  | 'rtsp'
+  | 'hls_mjpeg';
+
+export interface CameraSourceConfig {
+  mode: CameraCaptureMode;
+  audioDeviceId?: string;
+  fps?: number;
+  mirrorX?: boolean;
+  flipY?: boolean;
+  brightness?: number; // 0.5..1.5 (1 = normal)
+  contrast?: number; // 0.5..1.5 (1 = normal)
+  vdoNinjaUrl?: string;
+  roomId?: string;
+  streamUrl?: string;
+  ndiSourceName?: string;
+  ndiGroup?: string;
+  srtMode?: 'caller' | 'listener' | 'rendezvous';
+  srtLatencyMs?: number;
+  srtStreamId?: string;
+  srtPassphrase?: string;
+  whepToken?: string;
+  useLocalFfmpegBridge?: boolean;
+}
+
+export type CameraOutputProtocol =
+  | 'webrtc_link'
+  | 'vdo_ninja'
+  | 'webrtc_whip'
+  | 'srt'
+  | 'ndi'
+  | 'rtsp'
+  | 'rtmp'
+  | 'udp_mpegts';
+
+export interface CameraOutputTarget {
+  id: string;
+  name: string;
+  protocol: CameraOutputProtocol;
+  sourceId: string; // 'program' | 'preview' | MediaSource.id
+  enabled: boolean;
+  active: boolean;
+  // Shared / Protocol-specific fields
+  targetUrl: string;
+  roomId?: string;
+  vdoNinjaPushUrl?: string;
+  vdoNinjaViewUrl?: string;
+  bearerToken?: string;
+  srtMode?: 'caller' | 'listener' | 'rendezvous';
+  srtHost?: string;
+  srtPort?: number;
+  srtLatencyMs?: number;
+  srtStreamId?: string;
+  srtPassphrase?: string;
+  ndiName?: string;
+  ndiGroup?: string;
+  ndiMode?: 'ndi_full' | 'ndi_hx';
+  ndiAlpha?: boolean;
+  bitrateKbps?: number;
+  fps?: 30 | 60;
+}
+
 export interface MediaSource {
   id: string;
   name: string;
@@ -229,6 +314,7 @@ export interface MediaSource {
   browserUrl?: string;
   width?: number;
   height?: number;
+  cameraConfig?: CameraSourceConfig;
   textConfig?: TextSourceConfig;
   clockConfig?: ClockSourceConfig;
   colorConfig?: ColorSourceConfig;
@@ -317,6 +403,7 @@ export interface StudioProject {
   shortcuts: ShortcutBinding[];
   streamConfig?: StreamSettingsConfig;
   overlayEffects?: Record<'1' | '2' | '3' | '4', OverlayChannelEffectConfig>;
+  cameraOutputs?: CameraOutputTarget[];
 }
 
 export interface ChannelMeterLevels {

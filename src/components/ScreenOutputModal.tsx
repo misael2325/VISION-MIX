@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   X,
   Monitor,
@@ -7,9 +7,11 @@ import {
   Maximize2,
   MonitorOff,
   AlertTriangle,
+  CheckCircle2,
 } from 'lucide-react';
 import { OutputContentMode, OutputScreenInfo } from '../types/studio';
 import { parseResolutionString, RESOLUTION_PRESETS } from '../engine/resolutions';
+import { hasExtendedDesktop } from '../engine/screenManager';
 
 interface ScreenOutputModalProps {
   open: boolean;
@@ -56,8 +58,15 @@ export const ScreenOutputModal: React.FC<ScreenOutputModalProps> = ({
   const [customOutW, setCustomOutW] = useState(parsedCurrent.width);
   const [customOutH, setCustomOutH] = useState(parsedCurrent.height);
 
+  useEffect(() => {
+    if (open) {
+      onRefreshScreens(false);
+    }
+  }, [open, onRefreshScreens]);
+
   if (!open) return null;
 
+  const isExtended = hasExtendedDesktop();
   const projectorUrl = `${window.location.origin}${window.location.pathname}?output=projector`;
   const isPresetOrSpecial =
     outputResolution === 'project' ||
@@ -79,7 +88,7 @@ export const ScreenOutputModal: React.FC<ScreenOutputModalProps> = ({
                 Sistema de Pantallas Secundarias y Resoluciones (hasta 8K)
               </h2>
               <p className="text-xs text-[#9CA3AF]">
-                Configura la resolución maestra (SD, HD, Full HD, 2K, 4K, 5K, 6K, 8K o personalizada) y el monitor de salida
+                Detección automática de monitores/televisores conectados y configuración de salida
               </p>
             </div>
           </div>
@@ -103,16 +112,32 @@ export const ScreenOutputModal: React.FC<ScreenOutputModalProps> = ({
           {/* Monitor Detection */}
           <div className="bg-[#121419] border border-[#2A2E37] rounded p-3 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-white">
-                Pantallas detectadas ({screens.length})
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-white">
+                  Pantallas detectadas ({screens.length})
+                </span>
+                {permissionState === 'granted' ? (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs bg-[#16A34A]/15 border border-[#16A34A]/40 text-[10px] font-semibold text-[#4ADE80]">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Detección automática activa
+                  </span>
+                ) : isExtended ? (
+                  <span className="px-2 py-0.5 rounded-xs bg-[#EA580C]/20 border border-[#F97316]/50 text-[10px] font-semibold text-[#FDBA74]">
+                    2.ª pantalla HDMI/DisplayPort detectada
+                  </span>
+                ) : null}
+              </div>
               <button
                 type="button"
                 onClick={() => onRefreshScreens(true)}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2E3442] text-white"
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2E3442] text-white font-semibold border border-[#343B4A]"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Detectar pantallas</span>
+                <RefreshCw className="w-3.5 h-3.5 text-[#22C55E]" />
+                <span>
+                  {permissionState === 'granted'
+                    ? 'Actualizar pantallas'
+                    : 'Habilitar detección automática'}
+                </span>
               </button>
             </div>
 
@@ -145,7 +170,9 @@ export const ScreenOutputModal: React.FC<ScreenOutputModalProps> = ({
                       {scr.refreshRate ? `${scr.refreshRate} Hz` : `DPR ${scr.devicePixelRatio}x`}
                     </div>
                     <div className="text-[10px] text-[#7D8596] mt-0.5">
-                      {scr.isPrimary ? 'Monitor principal' : 'Pantalla secundaria / Externa'}
+                      {scr.isPrimary
+                        ? 'Monitor principal'
+                        : 'Pantalla secundaria / Externa (detectada automáticamente)'}
                     </div>
                   </button>
                 );
@@ -153,9 +180,24 @@ export const ScreenOutputModal: React.FC<ScreenOutputModalProps> = ({
             </div>
 
             {permissionState !== 'granted' && (
-              <p className="text-[11px] text-[#9CA3AF]">
-                Si conectaste un televisor o proyector secundario, pulsa "Detectar pantallas" para autorizar la API de gestión multi-monitor o abre la ventana de proyección externa abajo y arrástrala al segundo monitor.
-              </p>
+              <div className="rounded bg-[#181D27] border border-[#2C3547] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-[#CBD5E1] flex-1 min-w-[220px]">
+                  {isExtended
+                    ? 'Tu equipo tiene un escritorio extendido conectado. Pulsa "Habilitar detección automática" una sola vez para listar todos los monitores y proyectores al instante.'
+                    : permissionState === 'denied'
+                    ? 'El permiso de gestión de pantallas fue bloqueado en el navegador. Actívalo en el icono del candado de la barra de direcciones o usa "Abrir Página de Proyección" y arrástrala a tu televisor.'
+                    : 'Pulsa "Habilitar detección automática" para conceder acceso multi-monitor (el navegador recuerda este permiso automáticamente para futuras conexiones HDMI).'}
+                </p>
+                {permissionState !== 'denied' && (
+                  <button
+                    type="button"
+                    onClick={() => onRefreshScreens(true)}
+                    className="px-3 py-1.5 rounded bg-[#16A34A] hover:bg-[#15803D] text-white font-bold text-[11px] shrink-0"
+                  >
+                    Autorizar Monitores Ahora
+                  </button>
+                )}
+              </div>
             )}
           </div>
 

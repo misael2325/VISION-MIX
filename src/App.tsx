@@ -35,6 +35,7 @@ import {
 } from './engine/compositor';
 import {
   detectScreens,
+  hasExtendedDesktop,
   OUTPUT_CHANNEL_NAME,
   OutputChannelMessage,
   parseOutputResolution,
@@ -61,15 +62,47 @@ import { HardwareResourcesModal } from './components/HardwareResourcesModal';
 import { StreamConfigModal } from './components/StreamConfigModal';
 import { BannerOverlayModal } from './components/BannerOverlayModal';
 import { OverlayEffectsModal } from './components/OverlayEffectsModal';
+import { CameraBroadcastModal } from './components/CameraBroadcastModal';
+import { StandaloneMobileCamView } from './components/StandaloneMobileCamView';
+import { StandaloneWatchView } from './components/StandaloneWatchView';
+import {
+  connectVdoNinjaStream,
+  listenRemoteCameraRoom,
+  parseVdoNinjaLink,
+  RemoteCameraReceiverHandle,
+  startVdoNinjaOutputBroadcast,
+  startWebRtcOutputBroadcast,
+  startWhipBroadcast,
+  VdoNinjaReceiverHandle,
+  WebRtcBroadcastHandle,
+} from './engine/webrtcEngine';
 
 export default function App() {
-  const isStandaloneOutput = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    return new URLSearchParams(window.location.search).get('output') === 'projector';
+  const urlView = useMemo(() => {
+    if (typeof window === 'undefined') return { mode: 'studio' as const };
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('output') === 'projector') {
+      return { mode: 'projector' as const };
+    }
+    const camRoom = params.get('cam');
+    if (camRoom) {
+      return { mode: 'cam' as const, id: camRoom };
+    }
+    const watchChannel = params.get('watch');
+    if (watchChannel) {
+      return { mode: 'watch' as const, id: watchChannel };
+    }
+    return { mode: 'studio' as const };
   }, []);
 
-  if (isStandaloneOutput) {
+  if (urlView.mode === 'projector') {
     return <StandaloneProjectorWindow />;
+  }
+  if (urlView.mode === 'cam') {
+    return <StandaloneMobileCamView roomId={urlView.id} />;
+  }
+  if (urlView.mode === 'watch') {
+    return <StandaloneWatchView channelId={urlView.id} />;
   }
 
   return <StudioWorkspace />;
@@ -103,6 +136,10 @@ const StudioWorkspace: React.FC = () => {
   const [overlayEffectsModalOpen, setOverlayEffectsModalOpen] = useState(false);
   const [showScenesDrawer, setShowScenesDrawer] = useState(false);
   const [settingsSourceId, setSettingsSourceId] = useState<string | null>(null);
+  const [cameraBroadcastOpen, setCameraBroadcastOpen] = useState(false);
+  const [cameraBroadcastSourceId, setCameraBroadcastSourceId] = useState<string | null>(null);
+  const [activeViewerCounts, setActiveViewerCounts] = useState<Record<string, number>>({});
+  const [cameraOutputErrors, setCameraOutputErrors] = useState<Record<string, string>>({});
   const [screenModalOpen, setScreenModalOpen] = useState(false);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [guideModalOpen, setGuideModalOpen] = useState(false);
@@ -112,6 +149,10 @@ const StudioWorkspace: React.FC = () => {
   const [screenPermState, setScreenPermState] = useState<
     'granted' | 'prompt' | 'unsupported' | 'denied'
   >('prompt');
+  const [extendedDesktopDetected, setExtendedDesktopDetected] = useState<boolean>(() =>
+    hasExtendedDesktop()
+  );
+  const [dismissedMonitorHint, setDismissedMonitorHint] = useState(false);
   const [selectedScreenId, setSelectedScreenId] = useState<string | null>(
     project.lastScreenId
   );
@@ -119,6 +160,16 @@ const StudioWorkspace: React.FC = () => {
   const [projectorConnected, setProjectorConnected] = useState(false);
   const [disconnectAlert, setDisconnectAlert] = useState<string | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+
+  // Real Live Streaming State (Master Program + Mixed Audio -> FFmpeg RTMP/SRT or WebM)
+  const [isLiveStreaming, setIsLiveStreaming] = useState(false);
+  const [liveMode, setLiveMode] = useState<'rtmp_ffmpeg' | 'local_webm' | null>(null);
+  const [liveElapsedSec, setLiveElapsedSec] = useState(0);
+  const [liveBytesSent, setLiveBytesSent] = useState(0);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveNotice, setLiveNotice] = useState<string | null>(null);
+  const [ffmpegAvailable, setFfmpegAvailable] = useState<boolean | null>(null);
+  const [localRecordingUrl, setLocalRecordingUrl] = useState<string | null>(null);
 
   // Transition engine state
   const [tBarValue, setTBarValue] = useState(0);
@@ -169,6 +220,16 @@ const StudioWorkspace: React.FC = () => {
     value: number;
   } | null>(null);
 
+  const remoteCamReceiversRef = useRef<
+    Map<string, { roomId: string; handle: RemoteCameraReceiverHandle }>
+  >(new Map());
+  const vdoNinjaReceiversRef = useRef<
+    Map<string, { url: string; handle: VdoNinjaReceiverHandle }>
+  >(new Map());
+  const cameraBroadcastHandlesRef = useRef<
+    Map<string, WebRtcBroadcastHandle | { close: () => void }>
+  >(new Map());
+
   const projectRef = useRef(project);
   projectRef.current = project;
   const selectedLayerRef = useRef(selectedLayerId);
@@ -177,12 +238,21 @@ const StudioWorkspace: React.FC = () => {
   outputActiveRef.current = outputActive;
   const punchModeRef = useRef(multiviewPunchMode);
   punchModeRef.current = multiviewPunchMode;
+  const isLiveStreamingRef = useRef(isLiveStreaming);
+  isLiveStreamingRef.current = isLiveStreaming;
+
+  const liveSessionIdRef = useRef<string | null>(null);
+  const liveRecorderRef = useRef<MediaRecorder | null>(null);
+  const liveChunksRef = useRef<Blob[]>([]);
+  const liveChunkQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   // Derived lookups
   const sourcesMap = useMemo(
     () => new Map(project.sources.map((s) => [s.id, s])),
     [project.sources]
   );
+  const sourcesMapRef = useRef(sourcesMap);
+  sourcesMapRef.current = sourcesMap;
   const previewScene = useMemo(
     () => project.scenes.find((s) => s.id === project.previewSceneId),
     [project.scenes, project.previewSceneId]
@@ -239,11 +309,273 @@ const StudioWorkspace: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [project]);
 
+  // Trigger immediate compositor refresh whenever project structure/layer/source state changes
+  useEffect(() => {
+    forceFrameSyncRef.current = true;
+  }, [
+    project.scenes,
+    project.sources,
+    project.overlays,
+    project.activeOverlayIds,
+    project.previewSceneId,
+    project.programSceneId,
+    project.fadeToBlackActive,
+    project.resolution,
+    project.outputResolution,
+    project.outputContentMode,
+    project.performanceMode,
+    selectedLayerId,
+  ]);
+
+  // Check local server FFmpeg capability once for streaming & SRT/RTSP bridge
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/system/capabilities')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { hasFfmpeg?: boolean } | null) => {
+        if (active && data && typeof data.hasFfmpeg === 'boolean') {
+          setFfmpegAvailable(data.hasFfmpeg);
+        }
+      })
+      .catch(() => {
+        if (active) setFfmpegAvailable(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Live streaming elapsed clock
+  useEffect(() => {
+    if (!isLiveStreaming) return;
+    const started = Date.now();
+    setLiveElapsedSec(0);
+    const id = window.setInterval(() => {
+      setLiveElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isLiveStreaming]);
+
+  const stopLiveStream = useCallback(async () => {
+    const rec = liveRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    liveRecorderRef.current = null;
+
+    const sessionId = liveSessionIdRef.current;
+    liveSessionIdRef.current = null;
+    if (sessionId) {
+      await liveChunkQueueRef.current.catch(() => {});
+      void fetch(`/api/stream/stop?sessionId=${encodeURIComponent(sessionId)}`, {
+        method: 'POST',
+      }).catch(() => {});
+    }
+    setIsLiveStreaming(false);
+  }, []);
+
+  const startLiveStream = useCallback(async () => {
+    setLiveError(null);
+    setLiveNotice(null);
+    setLiveBytesSent(0);
+
+    const curr = projectRef.current;
+    const cfg = curr.streamConfig || createDefaultStreamConfig();
+    const enabledDests = cfg.destinations.filter((d) => d.enabled);
+
+    if (enabledDests.length === 0) {
+      setLiveError(
+        'Habilita al menos un destino de transmisión (YouTube, Facebook, Twitch o RTMP) antes de iniciar.'
+      );
+      return;
+    }
+
+    const pgmCanvas = masterProgramRef.current as
+      | (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream })
+      | null;
+    if (!pgmCanvas || typeof pgmCanvas.captureStream !== 'function') {
+      setLiveError('El lienzo de Programa no está listo para capturar video en este navegador.');
+      return;
+    }
+
+    audioEngine.unlock();
+    const videoStream = pgmCanvas.captureStream(cfg.fps);
+    const audioStream = audioEngine.getMasterAudioStream();
+    const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+    if (audioStream) {
+      combinedTracks.push(...audioStream.getAudioTracks());
+    }
+    const combinedStream = new MediaStream(combinedTracks);
+
+    const pushTargets = enabledDests
+      .filter((d) => d.serverUrl.trim())
+      .map((d) => {
+        const base = d.serverUrl.trim();
+        const key = d.streamKey.trim();
+        const fullUrl = key
+          ? `${base.endsWith('/') ? base : `${base}/`}${key}`
+          : base;
+        return {
+          url: fullUrl,
+          bitrateKbps: d.useCustomBitrate ? d.customBitrateKbps : cfg.bitrateKbps,
+        };
+      });
+
+    let activeSessionId: string | null = null;
+    let modeToUse: 'rtmp_ffmpeg' | 'local_webm' = 'local_webm';
+
+    const canAttemptFfmpeg = pushTargets.some(
+      (t) =>
+        t.url.startsWith('rtmp://') ||
+        t.url.startsWith('rtmps://') ||
+        t.url.startsWith('srt://') ||
+        t.url.startsWith('udp://')
+    );
+
+    if (canAttemptFfmpeg) {
+      try {
+        const startRes = await fetch('/api/stream/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targets: pushTargets,
+            videoBitrateKbps: cfg.bitrateKbps,
+            audioBitrateKbps: cfg.audioBitrateKbps,
+            fps: cfg.fps,
+            keyframeIntervalSec: cfg.keyframeIntervalSec,
+          }),
+        });
+        if (startRes.ok) {
+          const data = (await startRes.json()) as { sessionId?: string };
+          if (data.sessionId) {
+            activeSessionId = data.sessionId;
+            modeToUse = 'rtmp_ffmpeg';
+            setFfmpegAvailable(true);
+          }
+        } else if (startRes.status === 501) {
+          setFfmpegAvailable(false);
+          setLiveNotice(
+            'FFmpeg no está instalado en el servidor actual: se inició la codificación local WebM en tiempo real. Instala FFmpeg en tu PC (ver Guía Windows) para emitir directo por RTMP/SRT.'
+          );
+        } else {
+          const errData = (await startRes.json().catch(() => null)) as { error?: string } | null;
+          setLiveNotice(
+            errData?.error ||
+              'No se pudo abrir el puente RTMP; iniciando codificación local WebM de respaldo.'
+          );
+        }
+      } catch {
+        setLiveNotice(
+          'Sin conexión con puente RTMP local; codificando señal en formato WebM local.'
+        );
+      }
+    }
+
+    const preferredMime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8,opus')
+      ? 'video/webm;codecs=vp8,opus'
+      : MediaRecorder.isTypeSupported('video/webm')
+      ? 'video/webm'
+      : '';
+
+    try {
+      const recorder = preferredMime
+        ? new MediaRecorder(combinedStream, {
+            mimeType: preferredMime,
+            videoBitsPerSecond: cfg.bitrateKbps * 1000,
+            audioBitsPerSecond: cfg.audioBitrateKbps * 1000,
+          })
+        : new MediaRecorder(combinedStream);
+
+      liveChunksRef.current = [];
+      if (localRecordingUrl) {
+        URL.revokeObjectURL(localRecordingUrl);
+        setLocalRecordingUrl(null);
+      }
+
+      liveSessionIdRef.current = activeSessionId;
+      liveRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (!ev.data || ev.data.size === 0) return;
+        const blob = ev.data;
+        setLiveBytesSent((prev) => prev + blob.size);
+
+        if (activeSessionId) {
+          const sid = activeSessionId;
+          liveChunkQueueRef.current = liveChunkQueueRef.current.then(async () => {
+            if (liveSessionIdRef.current !== sid) return;
+            try {
+              const buf = await blob.arrayBuffer();
+              const res = await fetch(`/api/stream/chunk?sessionId=${encodeURIComponent(sid)}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/octet-stream' },
+                body: buf,
+              });
+              if (res.ok) {
+                const status = (await res.json()) as { lastError?: string | null };
+                if (status.lastError) {
+                  setLiveError(`FFmpeg RTMP: ${status.lastError}`);
+                }
+              }
+            } catch {
+              // ignore transient network chunk errors
+            }
+          });
+        } else {
+          liveChunksRef.current.push(blob);
+        }
+      };
+
+      recorder.onstop = () => {
+        combinedStream.getTracks().forEach((t) => t.stop());
+        if (!activeSessionId && liveChunksRef.current.length > 0) {
+          const finalBlob = new Blob(liveChunksRef.current, {
+            type: preferredMime || 'video/webm',
+          });
+          const url = URL.createObjectURL(finalBlob);
+          setLocalRecordingUrl(url);
+        }
+      };
+
+      recorder.start(1000);
+      setLiveMode(modeToUse);
+      setIsLiveStreaming(true);
+      forceFrameSyncRef.current = true;
+    } catch (err) {
+      if (activeSessionId) {
+        void fetch(`/api/stream/stop?sessionId=${encodeURIComponent(activeSessionId)}`, {
+          method: 'POST',
+        }).catch(() => {});
+        liveSessionIdRef.current = null;
+      }
+      setLiveError(
+        err instanceof Error
+          ? err.message
+          : 'No se pudo iniciar la captura de video/audio del estudio.'
+      );
+    }
+  }, [localRecordingUrl]);
+
+  const downloadLocalRecording = useCallback(() => {
+    if (!localRecordingUrl) return;
+    const a = document.createElement('a');
+    a.href = localRecordingUrl;
+    a.download = `vision-mix-emision-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.webm`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }, [localRecordingUrl]);
+
   // Screen detection & hotplug monitoring
   const refreshScreens = useCallback(async (requestPermission = false) => {
     const res = await detectScreens(requestPermission);
     setScreens(res.screens);
     setScreenPermState(res.permissionState);
+    setExtendedDesktopDetected(res.isExtended);
 
     setSelectedScreenId((prevId) => {
       if (prevId && res.screens.some((s) => s.id === prevId)) {
@@ -364,6 +696,137 @@ const StudioWorkspace: React.FC = () => {
       );
     }
   }, [project.sources, project.masterVolume, project.masterMuted, project.fadeToBlackActive, programSourceIds]);
+
+  // Escucha automática de cámaras remotas WebRTC (?cam=ROOM_ID) y VDO.Ninja / OBS.Ninja (?view=...)
+  useEffect(() => {
+    const activeReceivers = remoteCamReceiversRef.current;
+    const expected = new Map<string, MediaSource>();
+
+    const activeVdo = vdoNinjaReceiversRef.current;
+    const expectedVdo = new Map<string, MediaSource>();
+
+    for (const src of project.sources) {
+      if (src.type === 'remote_cam' && src.cameraConfig) {
+        if (src.cameraConfig.mode === 'vdo_ninja' && src.cameraConfig.vdoNinjaUrl?.trim()) {
+          expectedVdo.set(src.id, src);
+        } else if (src.cameraConfig.mode !== 'vdo_ninja' && src.cameraConfig.roomId) {
+          expected.set(src.id, src);
+        }
+      }
+    }
+
+    // Cerrar receptores WebRTC locales que ya no existan o cambiaron de sala
+    for (const [srcId, entry] of activeReceivers.entries()) {
+      const match = expected.get(srcId);
+      if (!match || match.cameraConfig?.roomId !== entry.roomId) {
+        entry.handle.close();
+        activeReceivers.delete(srcId);
+      }
+    }
+
+    // Abrir escucha WebRTC local para cada cámara móvil QR
+    for (const [srcId, src] of expected.entries()) {
+      const roomId = src.cameraConfig!.roomId!;
+      if (!activeReceivers.has(srcId)) {
+        const handle = listenRemoteCameraRoom(
+          roomId,
+          (stream) => {
+            const liveSrc =
+              projectRef.current.sources.find((s) => s.id === srcId) || src;
+            mediaRegistry.attachLiveStream(liveSrc, stream);
+            forceFrameSyncRef.current = true;
+            setProject((prev) => ({
+              ...prev,
+              sources: prev.sources.map((s) =>
+                s.id === srcId ? { ...s, status: 'live' } : s
+              ),
+            }));
+          },
+          (status) => {
+            if (status === 'waiting' || status === 'disconnected') {
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) =>
+                  s.id === srcId && s.status === 'live'
+                    ? { ...s, status: 'ready' }
+                    : s
+                ),
+              }));
+            }
+          }
+        );
+        activeReceivers.set(srcId, { roomId, handle });
+      }
+    }
+
+    // Cerrar receptores VDO.Ninja / OBS.Ninja que cambiaron de enlace o fueron eliminados
+    for (const [srcId, entry] of activeVdo.entries()) {
+      const match = expectedVdo.get(srcId);
+      if (!match || match.cameraConfig?.vdoNinjaUrl?.trim() !== entry.url) {
+        entry.handle.close();
+        activeVdo.delete(srcId);
+      }
+    }
+
+    // Conectar automáticamente enlaces VDO.Ninja / OBS.Ninja directamente por WebRTC SDK
+    for (const [srcId, src] of expectedVdo.entries()) {
+      const vdoUrl = src.cameraConfig!.vdoNinjaUrl!.trim();
+      if (!activeVdo.has(srcId) && src.status !== 'live') {
+        const handle = connectVdoNinjaStream(
+          vdoUrl,
+          (stream) => {
+            const liveSrc =
+              projectRef.current.sources.find((s) => s.id === srcId) || src;
+            mediaRegistry.attachLiveStream(liveSrc, stream);
+            forceFrameSyncRef.current = true;
+            setProject((prev) => ({
+              ...prev,
+              sources: prev.sources.map((s) =>
+                s.id === srcId ? { ...s, status: 'live' } : s
+              ),
+            }));
+          },
+          (status) => {
+            if (status === 'waiting' || status === 'error') {
+              setProject((prev) => ({
+                ...prev,
+                sources: prev.sources.map((s) =>
+                  s.id === srcId && s.status === 'live'
+                    ? { ...s, status: 'ready' }
+                    : s
+                ),
+              }));
+            }
+          }
+        );
+        activeVdo.set(srcId, { url: vdoUrl, handle });
+      }
+    }
+  }, [project.sources]);
+
+  // Enviar señal Tally en tiempo real a cámaras remotas (Programa / Vista Previa / Espera)
+  useEffect(() => {
+    for (const [srcId, entry] of remoteCamReceiversRef.current.entries()) {
+      const tallyState = programSourceIds.has(srcId)
+        ? 'program'
+        : previewSourceIds.has(srcId)
+        ? 'preview'
+        : 'idle';
+      entry.handle.sendTally(tallyState);
+    }
+  }, [previewSourceIds, programSourceIds]);
+
+  // Limpiar receptores y transmisiones de cámara al desmontar el estudio
+  useEffect(() => {
+    return () => {
+      remoteCamReceiversRef.current.forEach((entry) => entry.handle.close());
+      remoteCamReceiversRef.current.clear();
+      vdoNinjaReceiversRef.current.forEach((entry) => entry.handle.close());
+      vdoNinjaReceiversRef.current.clear();
+      cameraBroadcastHandlesRef.current.forEach((handle) => handle.close());
+      cameraBroadcastHandlesRef.current.clear();
+    };
+  }, []);
 
   // Clock & Countdown 1-second ticker
   useEffect(() => {
@@ -702,16 +1165,49 @@ const StudioWorkspace: React.FC = () => {
 
     let rafId = 0;
     let lastRenderedAt = 0;
+    let lastPvwRenderedAt = 0;
+    let lastPgmRenderedAt = 0;
+    let lastTransitionUiAt = 0;
     let lastOutputSentAt = 0;
     let disposed = false;
 
+    const sceneHasDynamicContent = (
+      scene: Scene | undefined,
+      map: Map<string, MediaSource>
+    ): boolean => {
+      if (!scene) return false;
+      for (const layer of scene.layers) {
+        if (!layer.visible) continue;
+        const src = map.get(layer.sourceId);
+        if (!src) continue;
+        if (
+          src.type === 'camera' ||
+          src.type === 'hdmi' ||
+          src.type === 'remote_cam' ||
+          src.type === 'ip_stream' ||
+          src.type === 'screen' ||
+          src.type === 'window' ||
+          ((src.type === 'video' || src.type === 'loop_video' || src.type === 'playlist') &&
+            src.playback.playing) ||
+          (src.type === 'clock' &&
+            (src.clockConfig?.running ||
+              src.clockConfig?.mode === 'clock' ||
+              src.clockConfig?.mode === 'target_time'))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const renderFrame = (now: number) => {
       if (disposed) return;
-      if (now - lastRenderedAt < 14) return;
+      const forceSync = forceFrameSyncRef.current;
+      if (!forceSync && now - lastRenderedAt < 15) return;
       lastRenderedAt = now;
 
       const curr = projectRef.current;
-      const srcMap = new Map(curr.sources.map((s) => [s.id, s]));
+      const srcMap = sourcesMapRef.current;
       const maxEdge =
         curr.performanceMode === 'low_ram'
           ? 960
@@ -735,29 +1231,36 @@ const StudioWorkspace: React.FC = () => {
         masterPgm.height = masterSize.height;
       }
 
-      // 1. Siempre renderizar Vista Previa maestra (activa tanto en Estudio como en Multivista)
-      const masterPvwCtx = masterPvw.getContext('2d', {
-        alpha: false,
-        desynchronized: curr.performanceMode === 'gpu_max',
-      });
+      // 1. Render Preview with smart idle cadence (~8fps when static vs 60fps when live/active)
       const pvwScene = curr.scenes.find((s) => s.id === curr.previewSceneId);
-      if (masterPvwCtx) {
-        renderSceneToCanvas(
-          masterPvwCtx,
-          masterPvw.width,
-          masterPvw.height,
-          pvwScene,
-          srcMap,
-          [],
-          [],
-          selectedLayerRef.current
-        );
-      }
+      const pvwDynamic = sceneHasDynamicContent(pvwScene, srcMap);
+      const shouldDrawPvw =
+        forceSync || pvwDynamic || now - lastPvwRenderedAt >= 125;
 
-      const pvwCanvas = previewCanvasRef.current;
-      if (pvwCanvas) {
-        const pvwCtx = pvwCanvas.getContext('2d');
-        pvwCtx?.drawImage(masterPvw, 0, 0, pvwCanvas.width, pvwCanvas.height);
+      if (shouldDrawPvw) {
+        lastPvwRenderedAt = now;
+        const masterPvwCtx = masterPvw.getContext('2d', {
+          alpha: false,
+          desynchronized: curr.performanceMode === 'gpu_max',
+        });
+        if (masterPvwCtx) {
+          renderSceneToCanvas(
+            masterPvwCtx,
+            masterPvw.width,
+            masterPvw.height,
+            pvwScene,
+            srcMap,
+            [],
+            [],
+            selectedLayerRef.current
+          );
+        }
+
+        const pvwCanvas = previewCanvasRef.current;
+        if (pvwCanvas) {
+          const pvwCtx = pvwCanvas.getContext('2d');
+          pvwCtx?.drawImage(masterPvw, 0, 0, pvwCanvas.width, pvwCanvas.height);
+        }
       }
 
       // 2. Calcular animaciones de entrada/salida activas para Overlays 1-4
@@ -833,123 +1336,152 @@ const StudioWorkspace: React.FC = () => {
         forceFrameSyncRef.current = true;
       }
 
-      // 3. Siempre renderizar Programa maestro (incluyendo transiciones, T-Bar, Overlays animados y FTB)
-      const masterPgmCtx = masterPgm.getContext('2d', {
-        alpha: false,
-        desynchronized: curr.performanceMode === 'gpu_max',
-      });
-      if (masterPgmCtx) {
-        if (
-          offscreenFromRef.current!.width !== masterPgm.width ||
-          offscreenFromRef.current!.height !== masterPgm.height
-        ) {
-          offscreenFromRef.current!.width = masterPgm.width;
-          offscreenFromRef.current!.height = masterPgm.height;
-          offscreenToRef.current!.width = masterPgm.width;
-          offscreenToRef.current!.height = masterPgm.height;
+      // 3. Renderizar Programa maestro con cadencia adaptativa (60fps si hay transición/video/cámara/emisión, ~10fps si está estático)
+      const activeAuto = transitionRef.current;
+      const activeTBar = tBarTransitionRef.current;
+      const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
+      const hasLiveOverlaySource = curr.overlays.some(
+        (ov) => ov.visible && activeOvSet.has(ov.id) && (() => {
+          const s = srcMap.get(ov.sourceId);
+          return Boolean(
+            s &&
+              (s.type === 'camera' ||
+                s.type === 'remote_cam' ||
+                s.type === 'ip_stream' ||
+                s.type === 'clock' ||
+                ((s.type === 'video' || s.type === 'loop_video') && s.playback.playing))
+          );
+        })()
+      );
+      const pgmDynamic =
+        Boolean(activeAuto?.active) ||
+        Boolean(activeTBar && activeTBar.value > 0) ||
+        hasActiveOvAnim ||
+        hasLiveOverlaySource ||
+        isLiveStreamingRef.current ||
+        sceneHasDynamicContent(pgmScene, srcMap);
+
+      const shouldDrawPgm =
+        forceSync || pgmDynamic || now - lastPgmRenderedAt >= 100;
+
+      if (shouldDrawPgm) {
+        lastPgmRenderedAt = now;
+        const masterPgmCtx = masterPgm.getContext('2d', {
+          alpha: false,
+          desynchronized: curr.performanceMode === 'gpu_max',
+        });
+        if (masterPgmCtx) {
+          if (
+            offscreenFromRef.current!.width !== masterPgm.width ||
+            offscreenFromRef.current!.height !== masterPgm.height
+          ) {
+            offscreenFromRef.current!.width = masterPgm.width;
+            offscreenFromRef.current!.height = masterPgm.height;
+            offscreenToRef.current!.width = masterPgm.width;
+            offscreenToRef.current!.height = masterPgm.height;
+          }
+
+          if (activeAuto && activeAuto.active) {
+            const elapsed = now - activeAuto.startTime;
+            const progress = Math.min(1, elapsed / activeAuto.durationMs);
+            if (now - lastTransitionUiAt >= 50 || progress >= 1) {
+              lastTransitionUiAt = now;
+              setTransitionProgress(progress);
+            }
+
+            const fromScene = curr.scenes.find((s) => s.id === activeAuto.fromSceneId);
+            const toScene = curr.scenes.find((s) => s.id === activeAuto.toSceneId);
+
+            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+            const toCtx = offscreenToRef.current!.getContext('2d')!;
+
+            renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
+            renderSceneToCanvas(
+              toCtx,
+              masterPgm.width,
+              masterPgm.height,
+              toScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds,
+              null,
+              animatedOverlays
+            );
+
+            compositeTransition(
+              masterPgmCtx,
+              masterPgm.width,
+              masterPgm.height,
+              offscreenFromRef.current!,
+              offscreenToRef.current!,
+              activeAuto.type,
+              progress
+            );
+
+            if (progress >= 1) {
+              const completedFrom = activeAuto.fromSceneId;
+              const completedTo = activeAuto.toSceneId;
+              transitionRef.current = null;
+              forceFrameSyncRef.current = true;
+              setIsTransitioning(false);
+              setTransitionProgress(0);
+              setProject((prev) => ({
+                ...prev,
+                programSceneId: completedTo,
+                previewSceneId: completedFrom,
+                fadeToBlackActive: false,
+              }));
+            }
+          } else if (activeTBar && activeTBar.value > 0) {
+            const fromScene = curr.scenes.find((s) => s.id === activeTBar.fromSceneId);
+            const toScene = curr.scenes.find((s) => s.id === activeTBar.toSceneId);
+            const fromCtx = offscreenFromRef.current!.getContext('2d')!;
+            const toCtx = offscreenToRef.current!.getContext('2d')!;
+            renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
+            renderSceneToCanvas(
+              toCtx,
+              masterPgm.width,
+              masterPgm.height,
+              toScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds,
+              null,
+              animatedOverlays
+            );
+            compositeTransition(
+              masterPgmCtx,
+              masterPgm.width,
+              masterPgm.height,
+              offscreenFromRef.current!,
+              offscreenToRef.current!,
+              curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType,
+              activeTBar.value
+            );
+          } else {
+            renderSceneToCanvas(
+              masterPgmCtx,
+              masterPgm.width,
+              masterPgm.height,
+              pgmScene,
+              srcMap,
+              curr.overlays,
+              curr.activeOverlayIds,
+              null,
+              animatedOverlays
+            );
+            if (curr.fadeToBlackActive) {
+              masterPgmCtx.fillStyle = '#000000';
+              masterPgmCtx.fillRect(0, 0, masterPgm.width, masterPgm.height);
+            }
+          }
         }
 
-        const activeAuto = transitionRef.current;
-        const activeTBar = tBarTransitionRef.current;
-
-        if (activeAuto && activeAuto.active) {
-          const elapsed = now - activeAuto.startTime;
-          const progress = Math.min(1, elapsed / activeAuto.durationMs);
-          setTransitionProgress(progress);
-
-          const fromScene = curr.scenes.find((s) => s.id === activeAuto.fromSceneId);
-          const toScene = curr.scenes.find((s) => s.id === activeAuto.toSceneId);
-
-          const fromCtx = offscreenFromRef.current!.getContext('2d')!;
-          const toCtx = offscreenToRef.current!.getContext('2d')!;
-
-          renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
-          renderSceneToCanvas(
-            toCtx,
-            masterPgm.width,
-            masterPgm.height,
-            toScene,
-            srcMap,
-            curr.overlays,
-            curr.activeOverlayIds,
-            null,
-            animatedOverlays
-          );
-
-          compositeTransition(
-            masterPgmCtx,
-            masterPgm.width,
-            masterPgm.height,
-            offscreenFromRef.current!,
-            offscreenToRef.current!,
-            activeAuto.type,
-            progress
-          );
-
-          if (progress >= 1) {
-            const completedFrom = activeAuto.fromSceneId;
-            const completedTo = activeAuto.toSceneId;
-            transitionRef.current = null;
-            forceFrameSyncRef.current = true;
-            setIsTransitioning(false);
-            setTransitionProgress(0);
-            setProject((prev) => ({
-              ...prev,
-              programSceneId: completedTo,
-              previewSceneId: completedFrom,
-              fadeToBlackActive: false,
-            }));
-          }
-        } else if (activeTBar && activeTBar.value > 0) {
-          const fromScene = curr.scenes.find((s) => s.id === activeTBar.fromSceneId);
-          const toScene = curr.scenes.find((s) => s.id === activeTBar.toSceneId);
-          const fromCtx = offscreenFromRef.current!.getContext('2d')!;
-          const toCtx = offscreenToRef.current!.getContext('2d')!;
-          renderSceneToCanvas(fromCtx, masterPgm.width, masterPgm.height, fromScene, srcMap);
-          renderSceneToCanvas(
-            toCtx,
-            masterPgm.width,
-            masterPgm.height,
-            toScene,
-            srcMap,
-            curr.overlays,
-            curr.activeOverlayIds,
-            null,
-            animatedOverlays
-          );
-          compositeTransition(
-            masterPgmCtx,
-            masterPgm.width,
-            masterPgm.height,
-            offscreenFromRef.current!,
-            offscreenToRef.current!,
-            curr.transitionType === 'CUT' ? 'FADE' : curr.transitionType,
-            activeTBar.value
-          );
-        } else {
-          const pgmScene = curr.scenes.find((s) => s.id === curr.programSceneId);
-          renderSceneToCanvas(
-            masterPgmCtx,
-            masterPgm.width,
-            masterPgm.height,
-            pgmScene,
-            srcMap,
-            curr.overlays,
-            curr.activeOverlayIds,
-            null,
-            animatedOverlays
-          );
-          if (curr.fadeToBlackActive) {
-            masterPgmCtx.fillStyle = '#000000';
-            masterPgmCtx.fillRect(0, 0, masterPgm.width, masterPgm.height);
-          }
+        const pgmCanvas = programCanvasRef.current;
+        if (pgmCanvas) {
+          const pgmCtx = pgmCanvas.getContext('2d');
+          pgmCtx?.drawImage(masterPgm, 0, 0, pgmCanvas.width, pgmCanvas.height);
         }
-      }
-
-      const pgmCanvas = programCanvasRef.current;
-      if (pgmCanvas) {
-        const pgmCtx = pgmCanvas.getContext('2d');
-        pgmCtx?.drawImage(masterPgm, 0, 0, pgmCanvas.width, pgmCanvas.height);
       }
 
       // 3. Render & Stream Full-Resolution Output (up to 8K UHD/DCI & Custom) in BOTH Estudio & Multivista
@@ -1098,6 +1630,9 @@ const StudioWorkspace: React.FC = () => {
           }
         }
       }
+
+      // Clear force sync at end of frame cycle so next static idle frame throttles cleanly
+      forceFrameSyncRef.current = false;
     };
 
     const rafLoop = (now: number) => {
@@ -1112,7 +1647,10 @@ const StudioWorkspace: React.FC = () => {
     const stopWorkerClock = startBackgroundFrameClock(30, () => {
       if (disposed) return;
       const now = performance.now();
-      if (outputActiveRef.current && (document.hidden || now - lastRenderedAt >= 45)) {
+      if (
+        (outputActiveRef.current || isLiveStreamingRef.current) &&
+        (document.hidden || now - lastRenderedAt >= 45)
+      ) {
         renderFrame(now);
       }
     });
@@ -1762,6 +2300,16 @@ const StudioWorkspace: React.FC = () => {
   };
 
   const handleDeleteSource = (sourceId: string) => {
+    const camEntry = remoteCamReceiversRef.current.get(sourceId);
+    if (camEntry) {
+      camEntry.handle.close();
+      remoteCamReceiversRef.current.delete(sourceId);
+    }
+    const vdoEntry = vdoNinjaReceiversRef.current.get(sourceId);
+    if (vdoEntry) {
+      vdoEntry.handle.close();
+      vdoNinjaReceiversRef.current.delete(sourceId);
+    }
     mediaRegistry.disposeSource(sourceId);
     setProject((prev) => ({
       ...prev,
@@ -1804,8 +2352,16 @@ const StudioWorkspace: React.FC = () => {
         onOpenGuideModal={() => setGuideModalOpen(true)}
         onOpenHardwareModal={() => setHardwareModalOpen(true)}
         onOpenStreamModal={() => setStreamModalOpen(true)}
+        onOpenCameraBroadcastModal={() => {
+          setCameraBroadcastSourceId(selectedSourceId || 'program');
+          setCameraBroadcastOpen(true);
+        }}
         streamDestinationsCount={
           project.streamConfig?.destinations.filter((d) => d.enabled).length || 0
+        }
+        isLiveStreaming={isLiveStreaming}
+        cameraOutputsCount={
+          (project.cameraOutputs || []).filter((o) => o.active).length
         }
         selectedScreen={selectedScreen}
         screensCount={screens.length}
@@ -1814,6 +2370,36 @@ const StudioWorkspace: React.FC = () => {
         outputResolution={project.outputResolution}
         lastSavedAt={lastSavedAt}
       />
+
+      {/* Automatic External Monitor Detection Prompt Banner */}
+      {extendedDesktopDetected &&
+        screens.length <= 1 &&
+        screenPermState === 'prompt' &&
+        !dismissedMonitorHint && (
+          <div className="bg-[#122620] border-b border-[#16A34A]/60 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <div className="flex items-center gap-2 text-[#BBF7D0]">
+              <span>
+                Se detectó un monitor o televisor externo conectado. Autoriza una sola vez la detección automática para seleccionarlo al instante.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void refreshScreens(true)}
+                className="px-3 py-0.5 rounded bg-[#16A34A] hover:bg-[#15803D] text-white font-bold"
+              >
+                Detectar Monitor Automáticamente
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissedMonitorHint(true)}
+                className="p-1 text-[#86EFAC] hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Recovery / Screen Disconnect Banners */}
       {showRecoveryBanner && (
@@ -2203,6 +2789,176 @@ const StudioWorkspace: React.FC = () => {
             sources: prev.sources.map((s) => (s.id === sourceId ? { ...s, ...patch } : s)),
           }))
         }
+        onOpenCameraBroadcast={(sourceId) => {
+          setSettingsSourceId(null);
+          setCameraBroadcastSourceId(sourceId);
+          setCameraBroadcastOpen(true);
+        }}
+        onReconnectVdoNinja={(sourceId) => {
+          const existing = vdoNinjaReceiversRef.current.get(sourceId);
+          if (existing) {
+            existing.handle.close();
+            vdoNinjaReceiversRef.current.delete(sourceId);
+          }
+          setProject((prev) => ({
+            ...prev,
+            sources: prev.sources.map((s) =>
+              s.id === sourceId ? { ...s, status: 'ready' } : s
+            ),
+          }));
+        }}
+      />
+
+      <CameraBroadcastModal
+        open={cameraBroadcastOpen}
+        onClose={() => setCameraBroadcastOpen(false)}
+        sources={project.sources}
+        outputs={project.cameraOutputs || []}
+        initialSourceId={cameraBroadcastSourceId}
+        onChangeOutputs={(cameraOutputs) => {
+          setProject((prev) => ({ ...prev, cameraOutputs }));
+        }}
+        activeViewerCounts={activeViewerCounts}
+        outputErrors={cameraOutputErrors}
+        onToggleOutputActive={(outputId) => {
+          void (async () => {
+            const curr = projectRef.current;
+            const out = (curr.cameraOutputs || []).find((o) => o.id === outputId);
+            if (!out) return;
+
+            setCameraOutputErrors((prev) => {
+              const next = { ...prev };
+              delete next[outputId];
+              return next;
+            });
+
+            if (out.active) {
+              const existingHandle = cameraBroadcastHandlesRef.current.get(outputId);
+              if (existingHandle) {
+                existingHandle.close();
+                cameraBroadcastHandlesRef.current.delete(outputId);
+              }
+              setActiveViewerCounts((prev) => ({ ...prev, [outputId]: 0 }));
+              setProject((prev) => ({
+                ...prev,
+                cameraOutputs: (prev.cameraOutputs || []).map((o) =>
+                  o.id === outputId ? { ...o, active: false } : o
+                ),
+              }));
+              return;
+            }
+
+            let stream: MediaStream | null = null;
+            if (out.sourceId === 'program') {
+              const pgm = masterProgramRef.current as
+                | (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream })
+                | null;
+              stream = pgm?.captureStream ? pgm.captureStream(out.fps || 60) : null;
+            } else if (out.sourceId === 'preview') {
+              const pvw = masterPreviewRef.current as
+                | (HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream })
+                | null;
+              stream = pvw?.captureStream ? pvw.captureStream(out.fps || 60) : null;
+            } else {
+              stream = mediaRegistry.getStream(out.sourceId);
+            }
+
+            if (out.protocol === 'webrtc_link') {
+              if (!stream) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]:
+                    'La cámara o señal seleccionada aún no tiene video activo. Actívala primero o elige Salida de Programa.',
+                }));
+                return;
+              }
+              const channelId = out.roomId || out.id;
+              const handle = startWebRtcOutputBroadcast(channelId, stream, (count) => {
+                setActiveViewerCounts((prev) => ({ ...prev, [outputId]: count }));
+              });
+              cameraBroadcastHandlesRef.current.set(outputId, handle);
+            } else if (out.protocol === 'webrtc_whip') {
+              if (!stream) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]:
+                    'La cámara o señal seleccionada no tiene video activo todavía.',
+                }));
+                return;
+              }
+              if (!out.targetUrl.trim()) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]: 'Ingresa la URL WHIP de destino antes de iniciar.',
+                }));
+                return;
+              }
+              try {
+                const handle = await startWhipBroadcast(
+                  out.targetUrl.trim(),
+                  stream,
+                  out.bearerToken
+                );
+                cameraBroadcastHandlesRef.current.set(outputId, handle);
+              } catch (err) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]:
+                    err instanceof Error
+                      ? err.message
+                      : 'No se pudo conectar al servidor WHIP.',
+                }));
+                return;
+              }
+            } else if (out.protocol === 'vdo_ninja') {
+              if (!stream) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]:
+                    'La cámara o señal seleccionada aún no tiene video activo. Actívala primero o elige Salida de Programa.',
+                }));
+                return;
+              }
+              try {
+                const parsed = parseVdoNinjaLink(out.vdoNinjaViewUrl || out.vdoNinjaPushUrl || '');
+                const desiredId =
+                  parsed.streamID || out.roomId || `VISIONMIX_${outputId.slice(-5)}`;
+                const handle = await startVdoNinjaOutputBroadcast(
+                  desiredId,
+                  stream,
+                  parsed.room,
+                  typeof parsed.password === 'string' ? parsed.password : undefined
+                );
+                cameraBroadcastHandlesRef.current.set(outputId, handle);
+                setProject((prev) => ({
+                  ...prev,
+                  cameraOutputs: (prev.cameraOutputs || []).map((o) =>
+                    o.id === outputId
+                      ? { ...o, active: true, vdoNinjaViewUrl: handle.viewerUrl }
+                      : o
+                  ),
+                }));
+                return;
+              } catch (err) {
+                setCameraOutputErrors((prev) => ({
+                  ...prev,
+                  [outputId]:
+                    err instanceof Error
+                      ? err.message
+                      : 'No se pudo publicar en VDO.Ninja.',
+                }));
+                return;
+              }
+            }
+
+            setProject((prev) => ({
+              ...prev,
+              cameraOutputs: (prev.cameraOutputs || []).map((o) =>
+                o.id === outputId ? { ...o, active: true } : o
+              ),
+            }));
+          })();
+        }}
       />
 
       <ScreenOutputModal
@@ -2256,11 +3012,17 @@ const StudioWorkspace: React.FC = () => {
         onChangeConfig={(streamConfig) =>
           setProject((prev) => ({ ...prev, streamConfig }))
         }
-        onOpenOverlayEffects={() => setOverlayEffectsModalOpen(true)}
-        onOpenBannerModal={() => {
-          setEditingBannerSourceId(null);
-          setBannerModalOpen(true);
-        }}
+        isLiveStreaming={isLiveStreaming}
+        liveMode={liveMode}
+        liveElapsedSec={liveElapsedSec}
+        liveBytesSent={liveBytesSent}
+        liveError={liveError}
+        liveNotice={liveNotice}
+        ffmpegAvailable={ffmpegAvailable}
+        hasLocalRecordingBlob={Boolean(localRecordingUrl)}
+        onStartLiveStream={() => void startLiveStream()}
+        onStopLiveStream={() => void stopLiveStream()}
+        onDownloadLocalRecording={downloadLocalRecording}
       />
 
       <OverlayEffectsModal
